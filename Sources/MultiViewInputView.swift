@@ -100,6 +100,7 @@ struct MultiViewInputView: View {
     var locked: Bool
     @State private var importing: Set<ViewSide> = []
     @State private var errorMessage: String?
+    @State private var notice: String?
 
     var body: some View {
         VStack(spacing: 10) {
@@ -108,6 +109,11 @@ struct MultiViewInputView: View {
                 GridRow { tile(.left); tile(.right) }
             }
             footnote
+            if let notice {
+                Label(notice, systemImage: "info.circle")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             if let errorMessage {
                 Label(errorMessage, systemImage: "exclamationmark.triangle")
                     .font(.caption).foregroundStyle(.orange)
@@ -123,9 +129,24 @@ struct MultiViewInputView: View {
                      occupied: Set(project.viewImages.keys),
                      locked: locked,
                      importing: importing.contains(side),
-                     onImport: { dropped in importView(dropped, side: side) },
+                     onImport: { images in importViews(images, startingAt: side) },
                      onRemove: { store.removeViewImage(side, for: project.id) },
                      onMove: { to in store.moveViewImage(side, to: to, for: project.id) })
+    }
+
+    /// Several images at once: the first goes to the tile they were dropped on, the rest fill the
+    /// empty slots in order (front, left, back, right). Images beyond the free slots are skipped.
+    private func importViews(_ images: [DroppedImage], startingAt side: ViewSide) {
+        guard !images.isEmpty else { return }
+        let free = ViewSide.allCases.filter {
+            $0 != side && project.viewImages[$0] == nil && !importing.contains($0)
+        }
+        let targets = [side] + free
+        for (image, target) in zip(images, targets) { importView(image, side: target) }
+        let skipped = images.count - min(images.count, targets.count)
+        notice = skipped > 0
+            ? "Skipped \(skipped) image\(skipped == 1 ? "" : "s"): only \(ViewSide.allCases.count) views are used."
+            : nil
     }
 
     /// Import off the main thread (load, Vision cutout, PNG encode live in ProjectStore's
@@ -175,7 +196,7 @@ private struct ViewSlotTile: View {
     let occupied: Set<ViewSide>
     let locked: Bool
     let importing: Bool
-    let onImport: (DroppedImage) -> Void
+    let onImport: ([DroppedImage]) -> Void
     let onRemove: () -> Void
     let onMove: (ViewSide) -> Void
     @State private var targeted = false
@@ -222,14 +243,16 @@ private struct ViewSlotTile: View {
                               style: StrokeStyle(lineWidth: targeted ? 2 : 1, dash: url == nil ? [5] : []))
         )
         .frame(minWidth: 120, maxWidth: .infinity, minHeight: 120, maxHeight: .infinity)
-        .onDrop(of: [.fileURL, .image], isTargeted: $targeted) { providers in
-            guard !busy else { return false }
-            return Self.handleDrop(providers, onImport)
+        .onDrop(of: DropLoader.types, isTargeted: $targeted) { providers in
+            guard !busy, !providers.isEmpty else { return false }
+            DropLoader.load(providers) { images in onImport(images) }
+            return true
         }
-        .fileImporter(isPresented: $showImporter, allowedContentTypes: [.image]) { result in
+        .fileImporter(isPresented: $showImporter, allowedContentTypes: [.image],
+                      allowsMultipleSelection: true) { result in
             switch result {
-            case .success(let u):
-                onImport(.url(u))
+            case .success(let urls):
+                onImport(urls.map(DroppedImage.url))
             case .failure(let error):
                 if (error as NSError).code != NSUserCancelledError {
                     importError = error.localizedDescription
@@ -267,26 +290,6 @@ private struct ViewSlotTile: View {
         .fixedSize()
         .accessibilityLabel("\(side.label) view options")
     }
-
-    static func handleDrop(_ providers: [NSItemProvider], _ onImport: @escaping (DroppedImage) -> Void) -> Bool {
-        guard let provider = providers.first else { return false }
-        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier) { item, _ in
-                var url: URL?
-                if let data = item as? Data { url = URL(dataRepresentation: data, relativeTo: nil) }
-                else if let u = item as? URL { url = u }
-                if let url { DispatchQueue.main.async { onImport(.url(url)) } }
-            }
-            return true
-        }
-        if provider.canLoadObject(ofClass: NSImage.self) {
-            _ = provider.loadObject(ofClass: NSImage.self) { obj, _ in
-                if let img = obj as? NSImage { DispatchQueue.main.async { onImport(.image(img)) } }
-            }
-            return true
-        }
-        return false
-    }
 }
 
 // MARK: - Image Sheet
@@ -310,6 +313,14 @@ struct SheetInputView: View {
         Group {
             if let sheetURL {
                 editor(sheetURL)
+                    // Dropping onto the editor replaces the sheet (first image; the rest are skipped).
+                    .onDrop(of: DropLoader.types, isTargeted: nil) { providers in
+                        guard !(locked || working || importingSheet), !providers.isEmpty else { return false }
+                        DropLoader.load(providers) { images in
+                            if let first = images.first { importSheet(first) }
+                        }
+                        return true
+                    }
             } else {
                 ImageDropView(imageURL: nil) { dropped in importSheet(dropped) }
                 .overlay {
@@ -517,12 +528,13 @@ struct SheetInputView: View {
                 }
                 views = SheetSplitter.extract(url: url, image: cg, regions: toExtract)
             }
+            let extracted = views
             await MainActor.run {
                 activeExtracts -= 1
                 guard generation == extractGeneration else { return }
-                store.applySheetSplit(grid: grid, regions: regions, views: views, unchangedSides: keptSides, for: id)
+                store.applySheetSplit(grid: grid, regions: regions, views: extracted, unchangedSides: keptSides, for: id)
                 let assigned = regions.filter { $0.side != nil }
-                message = assigned.count > views.count + keptSides.count
+                message = assigned.count > extracted.count + keptSides.count
                     ? "Some cells had no object after background removal: adjust their crop." : nil
             }
         }
