@@ -5,12 +5,13 @@ options:
     macOS: "14.0"
   createIntermediateGroups: true
 
-# Development: the engine comes from the sibling Hunyuan3D-Swift checkout (the multi-view fork),
-# not the vendored Packages/ copies. `make vendor-engine` re-syncs Packages/ from it for a
-# self-contained release tree.
+# The engine is vendored under Packages/. To develop against a sibling Hunyuan3D-Swift
+# checkout, run `make vendor-engine` to re-sync Packages/ from it.
 packages:
-  Hunyuan3D-Swift:
-    path: ../Hunyuan3D-Swift
+  Hy3DMLX:
+    path: Packages/Hy3DMLX
+  HunyuanPaintMLX:
+    path: Packages/HunyuanPaintMLX
 
 settings:
   base:
@@ -43,9 +44,9 @@ targets:
       - Sources
       - Resources/Assets.xcassets
     dependencies:
-      - package: Hunyuan3D-Swift
+      - package: Hy3DMLX
         product: Hy3DMLX
-      - package: Hunyuan3D-Swift
+      - package: HunyuanPaintMLX
         product: HunyuanPaintMLX
     settings:
       base:

@@ -2,7 +2,7 @@
 
 Modelr can build a shape from **one image, up to four tagged views, or one image sheet**, with
 Hunyuan3D 2.0 Multi-view Turbo running in-process (MLX Swift, see
-[`Hunyuan3D-Swift/docs/MULTIVIEW.md`](../../Hunyuan3D-Swift/docs/MULTIVIEW.md) for the model,
+[Hunyuan3D-Swift `docs/MULTIVIEW.md`](https://github.com/ZimengXiong/Hunyuan3D-Swift/blob/main/docs/MULTIVIEW.md) for the model,
 parity numbers and the `hy3d` CLI).
 
 ## Input modes
@@ -78,7 +78,8 @@ possible and still verified by sha256. *Import…* also accepts the repo root or
 The Debug configuration builds **Modelr Dev** (`com.zimeng.Modelr.dev`). It stores its data in
 `~/Library/Application Support/Modelr-Dev/` (models + projects), so an installed Modelr app, its
 settings and its downloaded models are never touched. `$MODELR_DATA_DIR` overrides the folder.
-The app links the engine from the sibling checkout `../Hunyuan3D-Swift` (local SPM package).
+The engine is vendored under `Packages/` (`Hy3DMLX`, `HunyuanPaintMLX`). To work on it, keep a
+Hunyuan3D-Swift checkout next to this repo and run `make vendor-engine` to re-sync `Packages/`.
 
 ```sh
 make gen            # xcodegen
@@ -86,7 +87,7 @@ make build          # Debug → .derived/Build/Products/Debug/Modelr Dev.app
 make run            # build + open Modelr Dev
 make test           # unit tests (pure core + stores; no GPU)
 make cli            # hy3d CLI from ../Hunyuan3D-Swift (xcodebuild, bundles the Metal kernels)
-make vendor-engine  # copy the engine sources into Packages/ for a self-contained release tree
+make vendor-engine  # re-sync Packages/ from ../Hunyuan3D-Swift
 ```
 
 Headless app smoke test of the multi-view flow (real store, runtime, engine and exporter):
