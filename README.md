@@ -16,6 +16,10 @@ times below are measured in-app on an M4 Max (with mesh decimation before paint)
 | shape · large | `hunyuan3d-dit-v2-0-turbo` (1.1b) | 8-step consistency | ~57 s |
 | paint · small | `hunyuan3d-paint-v2-0` | rgb color, 2048 atlas | ~94 s |
 | paint · large | `hunyuan3d-paintpbr-v2-1` | pbr (albedo + metallic-roughness), 4096 atlas | ~139 s |
+| shape · multi-view | `hunyuan3d-dit-v2-mv-turbo` (1.1b, official tencent weights) | 1-4 tagged views or an image sheet | ~98 s for 3 views (M2 16 GB, CLI) |
+
+multi-view input (front / left / back / right slots, or one image sheet split with OCR labels) is
+described in [`docs/MULTIVIEW.md`](docs/MULTIVIEW.md), with the separate `Modelr Dev` debug build.
 
 ## architecture!!
 
