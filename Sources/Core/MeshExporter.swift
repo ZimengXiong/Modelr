@@ -2,7 +2,7 @@ import Foundation
 
 /// A user-pickable export format for the generated mesh.
 enum MeshExportFormat: String, CaseIterable, Identifiable {
-    case glb, obj, stl, ply
+    case glb, obj, stl, threeMF = "3mf", ply
 
     var id: String { rawValue }
     var ext: String { rawValue }
@@ -13,7 +13,8 @@ enum MeshExportFormat: String, CaseIterable, Identifiable {
         switch self {
         case .glb: return "GLB · 3D / AR / web (single file)"
         case .obj: return "OBJ · mesh + material"
-        case .stl: return "STL · geometry (3D printing)"
+        case .stl: return "STL · geometry only, no color (3D printing)"
+        case .threeMF: return "3MF · multi-color 3D printing"
         case .ply: return "PLY · geometry data"
         }
     }
@@ -23,6 +24,7 @@ enum MeshExportFormat: String, CaseIterable, Identifiable {
         case .glb: return "shippingbox"
         case .obj: return "cube"
         case .stl: return "printer"
+        case .threeMF: return "paintpalette"
         case .ply: return "point.3.connected.trianglepath.dotted"
         }
     }
@@ -62,12 +64,15 @@ enum MeshExporter {
     /// `format` to `dest`. OBJ additionally writes a companion `.mtl` and `.png`
     /// next to `dest`. `metallicRoughness` affects GLB only (§4.8: PBR GLB carries
     /// albedo + metallic-roughness); the other formats have no standard slot for it.
+    /// `colorCount` applies to 3MF only: how many filament colors the texture is reduced to.
     static func export(meshURL: URL, texture: URL?, metallicRoughness: URL? = nil,
-                       format: MeshExportFormat, to dest: URL) throws {
+                       format: MeshExportFormat, colorCount: Int = ThreeMFExporter.defaultColorCount,
+                       to dest: URL) throws {
         let mesh = try read(meshURL: meshURL, textureURL: texture,
                             metallicRoughnessURL: metallicRoughness)
         switch format {
         case .stl: try encodeSTL(mesh).write(to: dest)
+        case .threeMF: try ThreeMFExporter.encode(mesh, colorCount: colorCount).write(to: dest)
         case .ply: try encodePLY(mesh).write(to: dest)
         case .glb: try encodeGLB(mesh).write(to: dest)
         case .obj:

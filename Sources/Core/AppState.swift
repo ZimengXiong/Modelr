@@ -130,11 +130,15 @@ enum PaintJobState: Equatable {
     case cancelling
     case failed(stage: String, message: String)
 
-    /// Cancel edges exist only from Rendering and Denoising in the §4.5 table.
+    /// Every stage before Committing can be stopped. Unwrapping and the engine's own steps
+    /// finish their current call first; the result is then discarded.
     var isCancellable: Bool {
         switch self {
-        case .rendering, .denoising: return true
-        default: return false
+        case .preparing, .unwrapping, .waitingForEngine, .loadingModel, .rendering, .denoising,
+             .decoding, .upscaling, .baking, .inpainting:
+            return true
+        default:
+            return false
         }
     }
 

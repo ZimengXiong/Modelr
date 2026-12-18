@@ -43,6 +43,9 @@ targets:
     sources:
       - Sources
       - Resources/Assets.xcassets
+      - path: Resources/Examples
+        type: folder
+        buildPhase: resources
     dependencies:
       - package: Hy3DMLX
         product: Hy3DMLX

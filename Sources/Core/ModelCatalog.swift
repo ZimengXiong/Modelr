@@ -80,7 +80,7 @@ enum ModelCatalog {
         // conversion is needed. Sizes + sha256 are the HF LFS digests at the pinned commit.
         CatalogModel(
             id: .shapeMultiview,
-            displayName: "Shape · Multi-view",
+            displayName: "Shape · Multi-view Turbo",
             detail: "Hunyuan3D 2mv turbo · 1.1B distilled · 1–4 reference views",
             repo: "tencent/Hunyuan3D-2mv",
             revision: "3a761b539b29fe4ff64714813aa9560fd66f5de0",

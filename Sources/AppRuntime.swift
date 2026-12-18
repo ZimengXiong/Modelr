@@ -153,6 +153,23 @@ final class AppRuntime {
     func pauseInstall(_ model: ModelID) { dispatch(.installPauseRequested(model)) }
     func resumeInstall(_ model: ModelID) { dispatch(.installResumeRequested(model)) }
     func removeInstall(_ model: ModelID) { dispatch(.installRemoveRequested(model)) }
+
+    /// Stop a download and discard what was fetched. A running download is paused first; its
+    /// files are removed a moment later, once the cancelled transfer has stopped writing.
+    /// Only ever touches an unfinished download: never an installed or failed model's files.
+    func cancelInstall(_ model: ModelID) {
+        switch state.installState(model) {
+        case .downloading: break
+        case .queued, .paused: dispatch(.installRemoveRequested(model)); return
+        default: return
+        }
+        dispatch(.installPauseRequested(model))
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard let self, case .paused = self.state.installState(model) else { return }
+            self.dispatch(.installRemoveRequested(model))
+        }
+    }
     func retryInstall(_ model: ModelID) { dispatch(.installRetryRequested(model)) }
     func importWeights(_ model: ModelID, from folder: URL) {
         dispatch(.importWeightsRequested(model, folder: folder))

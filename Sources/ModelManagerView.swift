@@ -41,7 +41,7 @@ struct ModelManagerView: View {
         var footnote: String {
             switch self {
             case .single: return "Shape from one photo."
-            case .multiView: return "Shape from 1–4 views or an image sheet. Turbo is fastest (5 steps); Fast and Standard run 30 steps, Standard with full guidance (about 2× Fast)."
+            case .multiView: return "Shape from 1–4 views or an image sheet. Turbo is fastest (5 steps), Fast adds detail (30 steps), Standard is best but slowest (30 steps, full guidance)."
             case .paint: return "Color texture for a finished shape (not needed for 3D printing)."
             }
         }
@@ -61,6 +61,7 @@ struct ModelManagerView: View {
             .padding(.top, 8)
             Text(group.footnote)
                 .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)   // wrap, never truncate
                 .padding(.horizontal, 20).padding(.top, 6)
             ForEach(group.models) { model in
                 ModelRow(model: model, importTarget: $importTarget)
@@ -142,8 +143,14 @@ private struct ModelRow: View {
             .frame(width: 108)
 
         case .queued:
-            Text("Waiting…").font(.caption).foregroundStyle(.secondary)
-                .frame(width: 108, alignment: .trailing)
+            // Waiting for the single download slot: leave the queue (nothing on disk yet).
+            HStack(spacing: 8) {
+                Text("Waiting…").font(.caption).foregroundStyle(.secondary)
+                Button { runtime.removeInstall(model) } label: {
+                    Text("Cancel")
+                }
+                .help("Remove from the download queue")
+            }
 
         case .downloading:
             Button { runtime.pauseInstall(model) } label: {

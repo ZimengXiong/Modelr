@@ -317,7 +317,28 @@ final class ProjectStore {
         guard let i = projects.firstIndex(where: { $0.id == id }) else { return }
         guard ShapeModel.compatible(with: projects[i].inputMode).contains(model) else { return }
         projects[i].shapeModel = model
+        UserDefaults.standard.set(model.rawValue, forKey: Self.lastShapeModelKey(projects[i].inputMode))
         save()
+    }
+
+    /// The shape model last picked for this kind of input (single image vs multi-view).
+    func lastUsedShapeModel(for mode: InputMode) -> ShapeModel? {
+        UserDefaults.standard.string(forKey: Self.lastShapeModelKey(mode)).flatMap(ShapeModel.init(rawValue:))
+    }
+
+    private static func lastShapeModelKey(_ mode: InputMode) -> String {
+        mode.isMultiView ? "lastShapeModel.multiView" : "lastShapeModel.single"
+    }
+
+    /// Keep a project on a model that can actually run: when its model isn't installed (or
+    /// doesn't fit the input mode), switch to the last-used model if installed, else the first
+    /// installed one. Does nothing when nothing suitable is installed (the UI offers a download).
+    func ensureUsableShapeModel(for id: Project.ID, isInstalled: (ShapeModel) -> Bool) {
+        guard let p = project(id) else { return }
+        let usable = ShapeModel.compatible(with: p.inputMode).filter(isInstalled)
+        guard !usable.isEmpty, !usable.contains(p.effectiveShapeModel) else { return }
+        let last = lastUsedShapeModel(for: p.inputMode)
+        setShapeModel(last.flatMap { usable.contains($0) ? $0 : nil } ?? usable[0], for: id)
     }
 
     // MARK: - input modes (single / multi view / image sheet)
@@ -373,10 +394,20 @@ final class ProjectStore {
         project.inputMode == .single ? imageURL(for: project) != nil : !shapeViewURLs(for: project).isEmpty
     }
 
-    /// The image representing the project (single input, else the front / first view).
+    /// The image representing the project in the sidebar: the first image it has, whatever the
+    /// current mode (single image, then Multi View front-first, then the sheet's views, then the
+    /// sheet), so switching modes doesn't change the thumbnail.
     func representativeImageURL(for project: Project) -> URL? {
-        if project.inputMode == .single { return imageURL(for: project) }
-        return shapeViewURLs(for: project).first?.url ?? imageURL(for: project)
+        if let single = imageURL(for: project) { return single }
+        let folder = folder(for: project.id)
+        for images in [project.viewImages, project.sheetViewImages] {
+            for side in ViewSide.allCases {
+                guard let name = images[side] else { continue }
+                let url = folder.appendingPathComponent(name)
+                if FileManager.default.fileExists(atPath: url.path) { return url }
+            }
+        }
+        return sheetImageURL(for: project)
     }
 
     /// Per-project counter bumped by every input mutation that must invalidate an in-flight

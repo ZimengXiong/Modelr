@@ -6,19 +6,35 @@ struct ContentView: View {
     @Environment(AppRuntime.self) private var runtime
     @Environment(ProjectStore.self) private var store
     @Environment(\.openSettings) private var openSettings
+    @FocusState private var sidebarFocused: Bool
 
     var body: some View {
         @Bindable var store = store
         NavigationSplitView {
-            List(selection: $store.selection) {
-                ForEach(store.projects) { project in
-                    ProjectRow(project: project)
-                        .tag(project.id)
-                        .contextMenu {
-                            Button("Delete", role: .destructive) {
-                                runtime.deleteProject(project.id)
-                            }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 4) {
+                        ForEach(store.projects) { project in
+                            sidebarRow(project).id(project.id)
                         }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.top, 8)
+                    .padding(.bottom, 12)
+                }
+                .focusable()
+                .focused($sidebarFocused)
+                .focusEffectDisabled()
+                .onKeyPress(.upArrow) { moveSelection(-1); return .handled }
+                .onKeyPress(.downArrow) { moveSelection(1); return .handled }
+                // A new project is inserted at the top: bring it into view.
+                .onChange(of: store.projects.first?.id) { _, first in
+                    guard let first else { return }
+                    DispatchQueue.main.async { withAnimation { proxy.scrollTo(first, anchor: .top) } }
+                }
+                .onChange(of: store.selection) { _, id in
+                    guard let id else { return }
+                    withAnimation { proxy.scrollTo(id) }
                 }
             }
             .navigationTitle("Projects")
@@ -55,6 +71,8 @@ struct ContentView: View {
                 }
             }
         }
+        .overlay(alignment: .bottom) { DownloadBar() }
+        .animation(.snappy(duration: 0.25), value: runtime.state.activeInstall)
         .sheet(isPresented: onboardingPresented) {
             OnboardingView()
                 .environment(runtime)
@@ -63,6 +81,42 @@ struct ContentView: View {
         .onChange(of: runtime.modelManagerSignal) { _, _ in
             openSettings()                       // generation CTA without weights (§4.9)
         }
+    }
+
+    /// One sidebar row: its own rounded highlight with a gap to the next row, so neighbours
+    /// never merge into one block (the system list draws them edge to edge).
+    private func sidebarRow(_ project: Project) -> some View {
+        let selected = store.selection == project.id
+        return ProjectRow(project: project, selected: selected)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(selected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(Color.clear))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .onTapGesture {
+                store.selection = project.id
+                sidebarFocused = true          // so ↑/↓ move between projects right away
+            }
+            .contextMenu {
+                Button(role: .destructive) {
+                    runtime.deleteProject(project.id)
+                } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+            .accessibilityAction { store.selection = project.id }   // VoiceOver / AXPress select
+    }
+
+    private func moveSelection(_ delta: Int) {
+        guard !store.projects.isEmpty else { return }
+        let current = store.projects.firstIndex { $0.id == store.selection } ?? -delta
+        let next = min(max(current + delta, 0), store.projects.count - 1)
+        store.selection = store.projects[next].id
     }
 
     /// First-run sheet visibility mirrors §4.1: shown while phase == onboarding.
@@ -81,6 +135,7 @@ struct ProjectRow: View {
     @Environment(AppRuntime.self) private var runtime
     @Environment(ProjectStore.self) private var store
     let project: Project
+    var selected = false
     @State private var thumb: NSImage?
 
     private var thumbKey: String {
@@ -92,16 +147,17 @@ struct ProjectRow: View {
             thumbnail
             VStack(alignment: .leading, spacing: 1) {
                 Text(project.name)
+                    .foregroundStyle(selected ? Color.white : Color.primary)
                     .lineLimit(1)
                 if let running = runningLine {
                     Text(running)
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(selected ? AnyShapeStyle(Color.white.opacity(0.85)) : AnyShapeStyle(.secondary))
                         .lineLimit(1)
                 } else {
                     Text(subtitle)
                         .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(selected ? AnyShapeStyle(Color.white.opacity(0.7)) : AnyShapeStyle(.tertiary))
                         .lineLimit(1)
                 }
             }
@@ -124,7 +180,9 @@ struct ProjectRow: View {
         ZStack(alignment: .bottomTrailing) {
             Group {
                 if let thumb {
-                    Image(nsImage: thumb).resizable().scaledToFill()
+                    // Fit, not fill: cut-out views are tall and tight, and filling a square
+                    // crops them to the torso.
+                    Image(nsImage: thumb).resizable().scaledToFit().padding(1)
                 } else {
                     Image(systemName: "photo")
                         .font(.system(size: 12))

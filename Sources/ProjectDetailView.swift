@@ -14,6 +14,8 @@ struct ProjectDetailView: View {
     @State private var showHistory = false
     @State private var showPaintSettings = false
     @State private var editorInputs: MaskEditorInputs?
+    @State private var renaming = false
+    @State private var draftName = ""
 
     // Touch-up editor state (controls live in the top toolbar while editing).
     @State private var tool: MaskTool = .brush
@@ -64,10 +66,77 @@ struct ProjectDetailView: View {
             .animation(.easeInOut(duration: 0.2), value: editorInputs?.id)
             .animation(.easeInOut(duration: 0.25), value: paintMode)
         }
-        .navigationTitle(project.name)
+        .modifier(CustomToolbarTitle(name: project.name))
+        // Follow installs/removals and mode switches so the picker never sits on a missing model.
+        .task(id: usableModelKey) { ensureUsableShapeModel() }
         .toolbar {
+            ToolbarItem(placement: .navigation) { titleView }
+            // Push every other item to the trailing edge.
+            if #available(macOS 26.0, *) {
+                ToolbarSpacer(.flexible)
+            } else {
+                ToolbarItem(placement: .navigation) { Spacer() }
+            }
             if isEditingMask { editToolbar } else { normalToolbar }
         }
+    }
+
+    /// The project name in the toolbar, with a pencil to rename it in place.
+    /// Return or clicking away saves, Escape cancels.
+    @ViewBuilder
+    private var titleView: some View {
+        if renaming {
+            HStack(spacing: 6) {
+                AutoFocusTextField(text: $draftName, placeholder: "Project name",
+                                   onEnd: commitRename, onCancel: { renaming = false })
+                    .frame(width: 220)
+                Button(action: commitRename) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.white, .green)
+                }
+                .buttonStyle(.borderless)
+                .help("Save name (Return)")
+                .accessibilityLabel("Save name")
+                // `renaming = false` first: the field then ends editing, and commitRename skips.
+                Button { renaming = false } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.white, .secondary)
+                }
+                .buttonStyle(.borderless)
+                .help("Cancel (Esc)")
+                .accessibilityLabel("Cancel rename")
+            }
+        } else {
+            HStack(spacing: 4) {
+                Text(project.name)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .onTapGesture(count: 2, perform: startRename)
+                Button(action: startRename) {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .help("Rename project")
+                .accessibilityLabel("Rename project")
+            }
+        }
+    }
+
+    private func startRename() {
+        draftName = project.name
+        renaming = true
+    }
+
+    private func commitRename() {
+        guard renaming else { return }
+        store.rename(project.id, to: draftName)   // ignores an empty name
+        renaming = false
     }
 
     /// Show the paint strip while painting, on a paint error, or when viewing a paint
@@ -104,12 +173,17 @@ struct ProjectDetailView: View {
     private var singleImagePane: some View {
         ZStack(alignment: .topTrailing) {
             ImageDropView(imageURL: store.imageURL(for: project),
-                          reloadKey: store.inputVersion(project.id)) { dropped in
-                switch dropped {
-                case .url(let url):   store.setImage(fromURL: url, for: project.id)
-                case .image(let img): store.setImage(img, for: project.id)
-                }
-            }
+                          reloadKey: store.inputVersion(project.id),
+                          onDrop: { dropped in
+                              switch dropped {
+                              case .url(let url):   store.setImage(fromURL: url, for: project.id)
+                              case .image(let img): store.setImage(img, for: project.id)
+                              }
+                          },
+                          onTryExample: Examples.single.map { url in
+                              { store.setImage(fromURL: url, for: project.id) }
+                          },
+                          locked: shapeJob.isRunning)
             if store.imageURL(for: project) != nil {
                 if !project.removeBackground {
                     badge("Remove background?", system: "person.crop.rectangle.badge.xmark", prominent: true) {
@@ -164,6 +238,7 @@ struct ProjectDetailView: View {
                 MeshViewer(content: textured)
             }
             paintStatusOverlay
+            historyOverlay
         }
     }
 
@@ -249,23 +324,6 @@ struct ProjectDetailView: View {
 
     @ToolbarContentBuilder
     private var normalToolbar: some ToolbarContent {
-        // Island 1 — version history
-        if !project.generations.isEmpty {
-            ToolbarItem(placement: .primaryAction) {
-                Button { showHistory = true } label: {
-                    Image(systemName: "clock.arrow.circlepath")
-                }
-                .help("Version history")
-                .popover(isPresented: $showHistory, arrowEdge: .bottom) {
-                    VersionHistoryView(projectID: project.id, onClose: { showHistory = false })
-                        .environment(store)
-                }
-            }
-            if #available(macOS 26.0, *) {
-                ToolbarSpacer(.fixed, placement: .primaryAction)
-            }
-        }
-
         // Island 2 — SHAPE setup: which model, and how hard it works.
         ToolbarItem(placement: .primaryAction) {
             HStack(spacing: 12) {
@@ -318,24 +376,51 @@ struct ProjectDetailView: View {
         return Menu {
             Section(source?.texture != nil ? "Painted model" : "Shape") {
                 ForEach(MeshExportFormat.allCases) { fmt in
-                    Button {
-                        if let source {
-                            startExport(meshURL: source.mesh, texture: source.texture,
-                                        metallicRoughness: source.mr, format: fmt)
+                    if fmt == .threeMF, source?.texture != nil {
+                        // A painted model: pick how many filament colors the texture becomes.
+                        Menu {
+                            ForEach([4, 8, 16], id: \.self) { n in
+                                Button("\(n) colors") {
+                                    if let source {
+                                        startExport(meshURL: source.mesh, texture: source.texture,
+                                                    metallicRoughness: source.mr, format: fmt, colorCount: n)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label(fmt.menuTitle, systemImage: fmt.icon)
                         }
-                    } label: {
-                        Label(fmt.menuTitle, systemImage: fmt.icon)
+                    } else {
+                        Button {
+                            if let source {
+                                startExport(meshURL: source.mesh, texture: source.texture,
+                                            metallicRoughness: source.mr, format: fmt)
+                            }
+                        } label: {
+                            Label(fmt == .threeMF ? "3MF · geometry (paint first for color)" : fmt.menuTitle,
+                                  systemImage: fmt.icon)
+                        }
                     }
                 }
             }
         } label: {
-            Label("Export", systemImage: "square.and.arrow.up")
-                .labelStyle(.titleAndIcon)
-                .font(.callout.weight(.semibold))
+            // `.menuStyle(.button)` + `.plain` renders this label as-is (the borderless menu
+            // style re-renders it as a native pop-up, with a full-size icon and no capsule).
+            HStack(spacing: 5) {
+                Image(systemName: "square.and.arrow.up").imageScale(.small)
+                Text("Export")
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
+            }
+            .font(.callout.weight(.semibold))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 12)
+            .frame(minWidth: 96, minHeight: Self.pillHeight, maxHeight: Self.pillHeight)
+            .background(Color.primary.opacity(0.10), in: Capsule())
+            .contentShape(Capsule())
         }
         .menuStyle(.button)
-        .buttonStyle(.bordered)
-        .controlSize(.large)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
         .fixedSize()
         .disabled(source == nil)
         .help(source == nil ? "Generate a shape to export it" : "Export model (STL, GLB, OBJ, PLY)")
@@ -367,7 +452,24 @@ struct ProjectDetailView: View {
         }
     }
 
-    // MARK: - install-state gates (§4.9 weightsMissing / §5 edge states)
+    /// Changes whenever the input mode or the set of installed shape models changes.
+    private var usableModelKey: String {
+        let installed = ShapeModel.allCases.filter { runtime.state.installState($0.modelID).isInstalled }
+        return project.inputMode.rawValue + ":" + installed.map(\.rawValue).joined(separator: ",")
+    }
+
+    private func ensureUsableShapeModel() {
+        guard !shapeJob.isRunning else { return }
+        // Only when the project's model is really absent: not while it is being verified at
+        // launch, queued or downloading (the user asked for it).
+        switch runtime.state.installState(project.effectiveShapeModel.modelID) {
+        case .notInstalled, .failed: break
+        default: if ShapeModel.compatible(with: project.inputMode).contains(project.effectiveShapeModel) { return }
+        }
+        store.ensureUsableShapeModel(for: project.id) { runtime.state.installState($0.modelID).isInstalled }
+    }
+
+        // MARK: - install-state gates (§4.9 weightsMissing / §5 edge states)
 
     /// Multi-view modes need the multi-view checkpoint; Single View works with any shape model.
     private var anyShapeModelInstalled: Bool {
@@ -401,7 +503,7 @@ struct ProjectDetailView: View {
     private var getModelHelp: String {
         guard project.inputMode.isMultiView else { return "Install a shape model to generate" }
         let model = project.effectiveShapeModel
-        return "Get \(model.label) model (\(model.detail))"
+        return "Get the \(model.label) model. \(model.detail)"
     }
 
     private var anyPaintModelInstalled: Bool {
@@ -439,8 +541,7 @@ struct ProjectDetailView: View {
                 .lineLimit(1)
                 .fixedSize()
                 .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .frame(minWidth: 96)
+                .frame(minWidth: 96, minHeight: Self.pillHeight)
                 .background(fill, in: Capsule())
                 .contentShape(Capsule())
         }
@@ -452,6 +553,9 @@ struct ProjectDetailView: View {
         let quality = project.paintAdvanced ? "Custom" : project.paintQuality.label
         return "\(project.paintModel.label) · \(quality)" + (project.autoPaint ? " · Auto" : "")
     }
+
+    /// Every toolbar pill (Generate, Paint, Export) shares this height and capsule shape.
+    private static let pillHeight: CGFloat = 28
 
     private var paintPink: Color { Color(red: 0.90, green: 0.25, blue: 0.85) }
     private var shapeBlue: Color { Color(red: 0.20, green: 0.50, blue: 0.95) }
@@ -487,7 +591,7 @@ struct ProjectDetailView: View {
     @ViewBuilder
     private var paintActionButton: some View {
         if paintJob.isRunning {
-            // §4.5 allows cancel only from Rendering/Denoising.
+            // Every stage before Committing can be stopped (see PaintJobState.isCancellable).
             actionPill("Stop", "stop.fill", fill: .red) { runtime.cancelPaint(project.id) }
                 .disabled(!paintJob.isCancellable)
                 .opacity(paintJob.isCancellable ? 1 : 0.45)
@@ -534,6 +638,7 @@ struct ProjectDetailView: View {
                 generateCTA
             }
             statusOverlay
+            if !paintMode { historyOverlay }      // in paint mode it sits on the paint pane
         }
     }
 
@@ -560,10 +665,39 @@ struct ProjectDetailView: View {
         }
     }
 
+    // MARK: - Version history
+
+    /// Version history, floating in the top-right corner of the right-most viewer.
+    @ViewBuilder
+    private var historyOverlay: some View {
+        if !project.generations.isEmpty {
+            Button { showHistory = true } label: {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 28, height: 28)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(.white.opacity(0.12)))
+                    .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help("Version history (\(project.generations.count))")
+            .accessibilityLabel("Version history")
+            .popover(isPresented: $showHistory, arrowEdge: .bottom) {
+                VersionHistoryView(projectID: project.id, onClose: { showHistory = false })
+                    .environment(store)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            .padding(10)
+        }
+    }
+
     // MARK: - Export
 
     private func startExport(meshURL: URL, texture: URL?, metallicRoughness: URL? = nil,
-                             format: MeshExportFormat) {
+                             format: MeshExportFormat,
+                             colorCount: Int = ThreeMFExporter.defaultColorCount) {
         let panel = NSSavePanel()
         let safe = project.name
             .replacingOccurrences(of: "/", with: "-")
@@ -580,7 +714,7 @@ struct ProjectDetailView: View {
                 do {
                     try MeshExporter.export(meshURL: meshURL, texture: texture,
                                             metallicRoughness: metallicRoughness,
-                                            format: format, to: dest)
+                                            format: format, colorCount: colorCount, to: dest)
                     DispatchQueue.main.async { NSWorkspace.shared.activateFileViewerSelecting([dest]) }
                 } catch {
                     DispatchQueue.main.async {
@@ -611,10 +745,10 @@ struct ProjectDetailView: View {
                 ForEach(ShapeModel.compatible(with: project.inputMode)) { m in
                     let state = runtime.state.installState(m.modelID)
                     if state.isInstalled {
-                        Button {
-                            store.setShapeModel(m, for: project.id)
-                        } label: {
-                            if m == current { Label(m.label, systemImage: "checkmark") } else { Text(m.label) }
+                        // A Toggle draws the system checkmark in the menu's own check column.
+                        Toggle(isOn: Binding(get: { m == current },
+                                             set: { if $0 { store.setShapeModel(m, for: project.id) } })) {
+                            Text(m.label)
                             Text(m.detail)
                         }
                     } else {
@@ -626,8 +760,8 @@ struct ProjectDetailView: View {
                             }
                             runtime.showModelManager()
                         } label: {
-                            Label("\(m.label): \(downloadHint(state, m))", systemImage: "arrow.down.circle")
-                            Text(m.detail)
+                            Text(m.label)
+                            Text("\(downloadHint(state, m)) · \(m.detail)")
                         }
                     }
                 }
@@ -636,7 +770,7 @@ struct ProjectDetailView: View {
             Button("Manage Models…") { runtime.showModelManager() }
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: project.inputMode.isMultiView ? "square.grid.2x2" : "cube")
+                Image(systemName: "cube")
                 Text(current.label)
             }
             .font(.callout)
@@ -645,15 +779,17 @@ struct ProjectDetailView: View {
         .menuStyle(.borderlessButton)
         .fixedSize()
         .disabled(shapeJob.isRunning)
-        .help("Shape model")
+        .help(project.inputMode.isMultiView
+              ? "Multi-view model: Turbo is fastest, Fast adds detail, Standard is best but slowest"
+              : "Shape model: Small is fastest, Large adds detail, MV Turbo treats the image as the front view")
     }
 
     private func downloadHint(_ state: ModelInstallState, _ m: ShapeModel) -> String {
         switch state {
-        case .downloading(let p): return "downloading \(Int(p.fraction * 100))%"
-        case .queued, .verifying: return "preparing…"
-        case .paused: return "resume download"
-        default: return "download \(OnboardingView.gb(ModelCatalog.model(m.modelID).totalBytes))"
+        case .downloading(let p): return "Downloading \(Int(p.fraction * 100))%"
+        case .queued, .verifying: return "Preparing…"
+        case .paused: return "Paused, click to resume"
+        default: return "Download \(OnboardingView.gb(ModelCatalog.model(m.modelID).totalBytes))"
         }
     }
 
@@ -848,6 +984,19 @@ private struct StreamImage: View {
         }
         .task(id: url.path) {
             image = (try? Data(contentsOf: url)).flatMap(NSImage.init(data:))
+        }
+    }
+}
+
+/// The toolbar shows our own title (with rename), so the system one is hidden. The window
+/// keeps the project name for the Window menu and Mission Control where the OS allows it.
+private struct CustomToolbarTitle: ViewModifier {
+    let name: String
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, *) {
+            content.navigationTitle(name).toolbar(removing: .title)
+        } else {
+            content.navigationTitle("")
         }
     }
 }

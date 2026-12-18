@@ -46,6 +46,10 @@ struct ImageDropView: View {
     let imageURL: URL?
     var reloadKey: Int = 0
     let onDrop: (DroppedImage) -> Void
+    /// Shows a "Try Example" button in the empty state when set.
+    var onTryExample: (() -> Void)? = nil
+    /// While a run uses the image it can't be replaced (button hidden, drops refused).
+    var locked = false
 
     @State private var targeted = false
     @State private var showImporter = false
@@ -61,6 +65,11 @@ struct ImageDropView: View {
                     .resizable()
                     .scaledToFit()
                     .padding(24)
+                if !locked {
+                    replaceButton
+                        .frame(maxHeight: .infinity, alignment: .bottom)
+                        .padding(.bottom, 18)
+                }
             } else if imageURL == nil {
                 VStack(spacing: 16) {
                     Image(systemName: "photo")
@@ -80,6 +89,9 @@ struct ImageDropView: View {
                     }
                     .buttonStyle(.plain)
                     .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
+                    if let onTryExample {
+                        TryExampleButton(action: onTryExample)
+                    }
                 }
             }
         }
@@ -110,8 +122,25 @@ struct ImageDropView: View {
         }
         .animation(.easeInOut(duration: 0.15), value: targeted)
         .onDrop(of: DropLoader.types, isTargeted: $targeted) { providers in
-            handleDrop(providers)
+            guard !locked else { return false }
+            return handleDrop(providers)
         }
+    }
+
+    /// Swap the image for another: opens the picker (dropping a new image works too).
+    private var replaceButton: some View {
+        Button { showImporter = true } label: {
+            Label("Replace Image…", systemImage: "arrow.triangle.2.circlepath")
+                .font(.callout.weight(.medium))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(.white.opacity(0.10)))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
+        .help("Choose another image, or drop one here")
     }
 
     /// One image here: the first image of the drop is used, the rest are skipped.
@@ -121,5 +150,24 @@ struct ImageDropView: View {
             if let first = images.first { onDrop(first) }
         }
         return true
+    }
+}
+
+/// Secondary empty-state action that fills the input with the bundled sample images.
+struct TryExampleButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label("Try Example", systemImage: "sparkles")
+                .font(.callout.weight(.medium))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(Color.primary.opacity(0.08), in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
+        .help("Load sample images to see how it works")
     }
 }

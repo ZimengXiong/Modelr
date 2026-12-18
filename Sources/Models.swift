@@ -103,13 +103,15 @@ enum ShapeModel: String, CaseIterable, Identifiable {
         }
     }
 
+    /// One line under each entry of the model menu: what it is good at · what it costs.
+    /// Speeds compare denoising only; loading and meshing cost the same for all.
     var detail: String {
         switch self {
-        case .small: return "2mini · 0.6B · fastest"
-        case .large: return "2.0 turbo · 1.1B · best detail"
-        case .multiview: return "2mv turbo · 1.1B · 1–4 views · 5 steps, fastest"
-        case .multiviewFast: return "2mv fast · 1.1B · 1–4 views · guidance-distilled, 30 steps"
-        case .multiviewStandard: return "2mv · 1.1B · 1–4 views · full guidance (CFG), slowest"
+        case .small: return "Fastest, lightest · least detail"
+        case .large: return "Sharper detail · slower than Small"
+        case .multiview: return "Fastest, least memory · softer fine detail"
+        case .multiviewFast: return "More detail · about 6× slower denoising"
+        case .multiviewStandard: return "Best quality · slowest, most memory"
         }
     }
 

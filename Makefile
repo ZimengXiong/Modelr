@@ -5,11 +5,21 @@ XCODEBUILD := xcodebuild -project Modelr.xcodeproj -scheme Modelr \
 DEV_APP    := $(DERIVED)/Build/Products/Debug/Modelr.app
 ENGINE     := ../Hunyuan3D-Swift
 
-.PHONY: run build release package test smoke gen clean vendor-engine cli
+.PHONY: run install build release package test smoke gen clean vendor-engine cli
 
 # Build (Debug) and launch the app
 run: build
 	open "$(DEV_APP)"
+
+# Build (Debug) and install to /Applications so Spotlight/Raycast find it (symlinks are not
+# indexed). Quits a running copy first so the new build is what opens.
+install: build
+	-osascript -e 'quit app id "com.zimeng.Modelr"'
+	@sleep 1
+	rm -rf /Applications/Modelr.app
+	ditto "$(DEV_APP)" /Applications/Modelr.app
+	mdimport /Applications/Modelr.app
+	open /Applications/Modelr.app
 
 # Headless CLI (hy3d) from the engine checkout; xcodebuild so MLX's Metal kernels are bundled.
 cli:

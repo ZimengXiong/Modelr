@@ -35,6 +35,17 @@ final class ReducerInstallTests: XCTestCase {
         XCTAssertEqual(s.installQueue, [.paintSmall])
     }
 
+    func testCancellingAQueuedInstallLeavesTheQueueWithoutTouchingFiles() {
+        var s = readyState()
+        reduce(&s, .installRequested(.shapeSmall))
+        reduce(&s, .installRequested(.paintSmall))
+        let effects = reduce(&s, .installRemoveRequested(.paintSmall))
+        XCTAssertEqual(effects, [.removeModelFiles(.paintSmall), .persistInstallIntents([.shapeSmall])])
+        XCTAssertEqual(s.installState(.paintSmall), .notInstalled)
+        XCTAssertEqual(s.installQueue, [])
+        XCTAssertEqual(s.activeInstall, .shapeSmall)
+    }
+
     func testDuplicateInstallRequestIsIdempotent() {
         var s = readyState()
         reduce(&s, .installRequested(.shapeSmall))

@@ -109,6 +109,11 @@ struct MultiViewInputView: View {
                 GridRow { tile(.left); tile(.right) }
             }
             footnote
+            if project.viewImages.isEmpty, importing.isEmpty, !locked, !Examples.views.isEmpty {
+                TryExampleButton {
+                    importViews(Examples.views.map(DroppedImage.url), startingAt: .front)
+                }
+            }
             if let notice {
                 Label(notice, systemImage: "info.circle")
                     .font(.caption).foregroundStyle(.secondary)
@@ -322,7 +327,8 @@ struct SheetInputView: View {
                         return true
                     }
             } else {
-                ImageDropView(imageURL: nil) { dropped in importSheet(dropped) }
+                ImageDropView(imageURL: nil, onDrop: { dropped in importSheet(dropped) },
+                              onTryExample: Examples.sheet.map { url in { importSheet(.url(url)) } })
                 .overlay {
                     if importingSheet { ProgressView().controlSize(.small) }
                 }
@@ -550,11 +556,12 @@ private struct SheetCanvas: View {
     let onCommit: ([SheetRegion]) -> Void
     @State private var size: CGSize?
     @State private var loadFailed = false
-    @GestureState private var dragStart: DragStart?
+    @State private var dragStart: DragStart?
 
     private struct DragStart {
         let id: Int
         let rect: CGRect
+        let location: CGPoint      // identifies the drag, so a cancelled one is never reused
     }
 
     private static let minSide: CGFloat = 24
@@ -619,7 +626,12 @@ private struct SheetCanvas: View {
                 regionView(r, scale: scale, origin: origin, imageSize: img)
             }
         }
+        .coordinateSpace(name: Self.canvasSpace)
     }
+
+    /// Drags are measured here, not in the dragged box (which moves with the drag and would
+    /// feed its own offset back into the translation, making the box jitter).
+    private static let canvasSpace = "sheetCanvas"
 
     private func regionView(_ r: SheetRegion, scale: CGFloat, origin: CGPoint, imageSize: CGSize) -> some View {
         let rect = CGRect(x: origin.x + r.x * scale, y: origin.y + r.y * scale,
@@ -652,14 +664,13 @@ private struct SheetCanvas: View {
     }
 
     private func drag(_ id: Int, scale: CGFloat, imageSize: CGSize, resize: Bool) -> some Gesture {
-        DragGesture(minimumDistance: 2)
-            .updating($dragStart) { _, start, _ in
-                guard start == nil, let i = regions.firstIndex(where: { $0.id == id }) else { return }
-                start = DragStart(id: id, rect: regions[i].rect)
-            }
+        DragGesture(minimumDistance: 2, coordinateSpace: .named(Self.canvasSpace))
             .onChanged { g in
-                guard let start = dragStart, start.id == id,
-                      let i = regions.firstIndex(where: { $0.id == id }) else { return }
+                guard let i = regions.firstIndex(where: { $0.id == id }) else { return }
+                if dragStart?.id != id || dragStart?.location != g.startLocation {
+                    dragStart = DragStart(id: id, rect: regions[i].rect, location: g.startLocation)
+                }
+                guard let start = dragStart else { return }
                 let dx = g.translation.width / scale, dy = g.translation.height / scale
                 var r = start.rect
                 if resize {
@@ -684,6 +695,7 @@ private struct SheetCanvas: View {
                 regions[i].rect = snapped
             }
             .onEnded { _ in
+                dragStart = nil
                 onCommit(regions)
             }
     }
