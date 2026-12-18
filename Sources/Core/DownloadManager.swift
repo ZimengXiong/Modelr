@@ -26,6 +26,9 @@ final class DownloadManager: @unchecked Sendable {
         var session: URLSession = .shared
         /// Emit a progress event at most every N bytes (plus file boundaries).
         var progressByteInterval: Int64 = 4 << 20
+        /// Already-on-disk copies of a catalog file to reuse instead of downloading (hard-linked
+        /// when on the same volume, else copied). Size must match; the verify step still hashes.
+        var localSources: @Sendable (ModelID, CatalogFile) -> [URL] = { _, _ in [] }
     }
 
     private let config: Configuration
@@ -144,6 +147,18 @@ final class DownloadManager: @unchecked Sendable {
                 }
                 try FileManager.default.createDirectory(
                     at: final.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if let src = config.localSources(model, file).first(where: { Self.fileSize($0) == file.bytes }) {
+                    try? FileManager.default.removeItem(at: final)
+                    do { try FileManager.default.linkItem(at: src, to: final) }       // zero-copy
+                    catch { try FileManager.default.copyItem(at: src, to: final) }
+                    completedBytes += file.bytes
+                    var p = DownloadProgress()
+                    p.fileIndex = index + 1; p.fileCount = cat.files.count
+                    p.currentFileName = file.path; p.fileBytes = file.bytes; p.fileTotal = file.bytes
+                    p.totalBytes = completedBytes; p.totalExpected = cat.totalBytes
+                    emit(.downloadProgressed(model, attempt: attempt, progress: p))
+                    continue                                   // hashed by the verify step
+                }
                 try await downloadFile(model: model, catalog: cat, file: file,
                                        fileIndex: index, completedBytes: &completedBytes,
                                        attempt: attempt)
@@ -317,6 +332,12 @@ final class DownloadManager: @unchecked Sendable {
             let scoped = folder.startAccessingSecurityScopedResource()
             defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
 
+            // Accept the slot folder itself or an HF repo checkout containing the subfolder.
+            var folder = folder
+            if let sub = cat.remoteSubfolder,
+               fm.fileExists(atPath: folder.appendingPathComponent(sub).path) {
+                folder = folder.appendingPathComponent(sub)
+            }
             for file in cat.files {                        // size validation first
                 let src = folder.appendingPathComponent(file.path)
                 guard Self.fileSize(src) == file.bytes else {
@@ -332,7 +353,8 @@ final class DownloadManager: @unchecked Sendable {
                     try fm.createDirectory(at: dst.deletingLastPathComponent(),
                                            withIntermediateDirectories: true)
                     try? fm.removeItem(at: dst)
-                    try fm.copyItem(at: src, to: dst)
+                    // hard link when possible (same volume, no extra disk), else copy
+                    if (try? fm.linkItem(at: src, to: dst)) == nil { try fm.copyItem(at: src, to: dst) }
                     guard try Self.sha256(of: dst) == file.sha256 else {
                         try? fm.removeItem(at: dst)
                         emit(.importWeightsFinished(
@@ -361,7 +383,14 @@ final class DownloadManager: @unchecked Sendable {
 
     private func describe(_ error: Error) -> String {
         switch error {
-        case Failure.http(let code): return "The server returned HTTP \(code)."
+        case Failure.http(let code):
+            switch code {
+            case 401, 403: return "The server refused the download (HTTP \(code)). The model may require accepting its license on huggingface.co; or use Import to install a local copy."
+            case 404: return "The model file wasn't found on the server (HTTP 404). Update Modelr, or use Import with a local copy."
+            case 429: return "Hugging Face is rate-limiting downloads (HTTP 429). Wait a few minutes, then Retry."
+            case 500...599: return "The server had a problem (HTTP \(code)). Retry in a moment; the download resumes where it stopped."
+            default: return "The server returned HTTP \(code)."
+            }
         case Failure.hashMismatch(let path): return "\(path) failed checksum verification."
         case Failure.shortRead: return "The connection ended before the file was complete."
         case Failure.message(let m): return m

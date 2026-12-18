@@ -28,6 +28,10 @@ final class AppRuntime {
         var seed: UInt64?
     }
     private(set) var lastShapeRunDetails: [Project.ID: RunDetails] = [:]
+    /// When the current shape run was staged (drives the elapsed-time readout).
+    private(set) var shapeStartedAt: [Project.ID: Date] = [:]
+    /// Engine report of the last finished shape run (time, peak memory, low-memory mode).
+    private(set) var lastShapeReport: [Project.ID: ShapeRunReport] = [:]
     private(set) var lastPaintRunDetails: [Project.ID: RunDetails] = [:]
 
     @ObservationIgnored private let shapeEngine = ShapeEngine()
@@ -56,7 +60,8 @@ final class AppRuntime {
             .paint: { await paint.evictAndWait() },
         ])
         downloads = DownloadManager(
-            configuration: .init(rootDir: ModelStore.modelsRoot),
+            configuration: .init(rootDir: ModelStore.modelsRoot,
+                                 localSources: { ModelCatalog.localCandidates($0, $1) }),
             emit: { [bridge] event in bridge.send(event) })
         bridge.runtime = self
     }
@@ -119,6 +124,7 @@ final class AppRuntime {
 
     func requestGenerate(_ id: Project.ID) {
         guard let project = store.project(id) else { return }
+        lastShapeReport[id] = nil
         dispatch(.shapeGenerateRequested(project: id, model: project.resolvedSettings.model.modelID))
     }
 
@@ -196,6 +202,7 @@ final class AppRuntime {
                 let staged = try store.stageShapeRun(for: project)
                 stagedShapes[project] = (token, staged)
                 shapePreviews[project] = nil
+                shapeStartedAt[project] = Date()
                 lastShapeRunDetails[project] = RunDetails(model: staged.settings.model.label,
                                                           seed: staged.seed)
                 dispatch(.shapeStaged(project: project, token: token, error: nil))
@@ -214,7 +221,7 @@ final class AppRuntime {
                 break
             }
             stagedShapes[project] = nil
-            let error = store.commitShapeRun(staged)
+            let error = store.commitShapeRun(staged, peakMemoryBytes: lastShapeReport[project]?.peakMLXBytes)
             shapePreviews[project] = nil
             store.clearStreamFiles(for: project)
             dispatch(.shapeCommitFinished(project: project, token: token, error: error))
@@ -334,8 +341,9 @@ final class AppRuntime {
         }
         let bridge = bridge
         var run: ShapeEngine.Run!
-        run = shapeEngine.generate(
+        let request = ShapeEngine.Request(
             imageURL: staged.input,
+            views: staged.views,
             output: staged.mesh,
             weightsURL: weights,
             quantize: staged.settings.quant.flag,
@@ -343,6 +351,9 @@ final class AppRuntime {
             guidance: Float(staged.settings.guidance),
             resolution: staged.settings.octree,
             seed: staged.seed,
+            lowMemory: staged.settings.lowMemory)
+        run = shapeEngine.generate(
+            request,
             onProgress: { stage, _, fraction in
                 if let mapped = Self.mapShapeStage(stage) {
                     bridge.send(.shapeEngineStage(project: project, token: token,
@@ -356,12 +367,19 @@ final class AppRuntime {
                     self.shapePreviews[project] = url
                 }
             },
+            onReport: { report in
+                Task { @MainActor in
+                    guard let self = bridge.runtime,
+                          self.state.shape[project]?.token == token else { return }
+                    self.lastShapeReport[project] = report
+                }
+            },
             onFinish: { outcome in
                 let result: EngineResult
                 switch outcome {
                 case .success: result = .success
                 case .failure(let message):
-                    result = run.cancelled ? .cancelled : .failure(message)
+                    result = run.cancelled && !run.stoppedForMemory ? .cancelled : .failure(message)
                 }
                 bridge.send(.shapeEngineFinished(project: project, token: token, result: result))
             })
@@ -432,7 +450,7 @@ final class AppRuntime {
     /// Hy3DMLX emits: "Conditioning image", "Denoising (k/N)", "Decoding shape",
     /// "Building mesh", "Done" (+ "Loading model…" on cache miss).
     static func mapShapeStage(_ stage: String) -> ShapeStage? {
-        if stage.hasPrefix("Conditioning") { return .conditioning }
+        if stage.hasPrefix("Conditioning") { return .conditioning }   // "Conditioning image" / "Conditioning N views"
         if stage.hasPrefix("Denoising") {
             let (step, total) = parseProgress(stage)
             return .denoising(step: step, total: total)

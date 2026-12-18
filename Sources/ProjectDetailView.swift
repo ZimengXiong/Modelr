@@ -78,7 +78,30 @@ struct ProjectDetailView: View {
         return project.currentGeneration?.kind == .paint
     }
 
+    /// Input pane: the mode picker over the mode's input UI.
     private var imagePane: some View {
+        VStack(spacing: 0) {
+            InputModePicker(project: project, disabled: shapeJob.isRunning || isEditingMask)
+                .padding(.top, 12)
+            switch project.inputMode {
+            case .single: singleImagePane
+            case .multiView: MultiViewInputView(project: project, locked: shapeJob.isRunning)
+            case .sheet: SheetInputView(project: project, locked: shapeJob.isRunning)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if project.inputMode != .single, let importError = store.importErrors[project.id] {
+                Label(importError, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .padding(10)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                    .padding(12)
+                    .onTapGesture { store.clearImportError(project.id) }
+            }
+        }
+    }
+
+    private var singleImagePane: some View {
         ZStack(alignment: .topTrailing) {
             ImageDropView(imageURL: store.imageURL(for: project),
                           reloadKey: store.inputVersion(project.id)) { dropped in
@@ -264,7 +287,7 @@ struct ProjectDetailView: View {
         // Island 3 — PAINT: same template, paint-colored action. Visible as soon as
         // the project has an image so the pipeline is discoverable; the action is
         // gated (with a reason tooltip) until a shape mesh exists (§5, edge states).
-        if store.imageURL(for: project) != nil || project.currentGeneration != nil {
+        if store.hasShapeInput(project) || project.currentGeneration != nil {
             if #available(macOS 26.0, *) {
                 ToolbarSpacer(.fixed, placement: .primaryAction)
             }
@@ -290,9 +313,32 @@ struct ProjectDetailView: View {
 
     // MARK: - install-state gates (§4.9 weightsMissing / §5 edge states)
 
+    /// Multi-view modes need the multi-view checkpoint; Single View works with any shape model.
     private var anyShapeModelInstalled: Bool {
-        runtime.state.installState(.shapeSmall).isInstalled
-            || runtime.state.installState(.shapeLarge).isInstalled
+        if project.inputMode.isMultiView { return runtime.state.installState(.shapeMultiview).isInstalled }
+        return ShapeModel.allCases.contains { runtime.state.installState($0.modelID).isInstalled }
+    }
+
+    /// Get the model this mode needs: start the multi-view download right away (progress shows
+    /// in Settings → Models), else open the model manager.
+    private func getShapeModel() {
+        if project.inputMode.isMultiView {
+            switch runtime.state.installState(.shapeMultiview) {
+            case .notInstalled, .failed: runtime.install(.shapeMultiview)
+            case .paused: runtime.resumeInstall(.shapeMultiview)
+            default: break
+            }
+        }
+        runtime.showModelManager()
+    }
+
+    private var getModelTitle: String {
+        guard project.inputMode.isMultiView else { return "Get Models" }
+        switch runtime.state.installState(.shapeMultiview) {
+        case .downloading(let p): return "Downloading \(Int(p.fraction * 100))%"
+        case .queued, .verifying: return "Preparing Model…"
+        default: return "Get Multi-view Model"
+        }
     }
     private var anyPaintModelInstalled: Bool {
         runtime.state.installState(.paintSmall).isInstalled
@@ -347,7 +393,7 @@ struct ProjectDetailView: View {
 
     @ViewBuilder
     private var shapeActionButton: some View {
-        if store.imageURL(for: project) != nil {
+        if store.hasShapeInput(project) {
             if shapeJob.isRunning {
                 // Cancel edges exist for Preparing…Decoding only (§4.4): the
                 // button stays visible but inert during Meshing/Committing.
@@ -357,8 +403,9 @@ struct ProjectDetailView: View {
             } else if !anyShapeModelInstalled {
                 // No shape weights at all: an explicit CTA that routes to the model
                 // manager (§4.9 weightsMissing — never a bare error).
-                actionPill("Get Models", "arrow.down.circle", fill: .gray) { runtime.showModelManager() }
-                    .help("Install a shape model to generate")
+                actionPill(getModelTitle, "arrow.down.circle", fill: .gray) { getShapeModel() }
+                    .help(project.inputMode.isMultiView ? "Multi View and Image Sheet need the Hunyuan3D-2mv model (4.9 GB)"
+                                                        : "Install a shape model to generate")
             } else if project.generations.isEmpty {
                 actionPill("Generate", "play.fill", fill: shapeBlue) { runtime.requestGenerate(project.id) }
             } else {
@@ -417,7 +464,7 @@ struct ProjectDetailView: View {
             } else if shapeJob.isRunning {
                 PointCloud()                     // animation while loading (no content yet)
                     .frame(width: 150, height: 150)
-            } else if store.imageURL(for: project) != nil, case .idle = shapeJob {
+            } else if store.hasShapeInput(project), case .idle = shapeJob {
                 // Image imported but nothing generated yet: a clear CTA in the pane
                 // itself (the toolbar pill alone is easy to miss on first use).
                 generateCTA
@@ -441,8 +488,9 @@ struct ProjectDetailView: View {
             if anyShapeModelInstalled {
                 actionPill("Generate", "play.fill", fill: shapeBlue) { runtime.requestGenerate(project.id) }
             } else {
-                actionPill("Get Models", "arrow.down.circle", fill: .gray) { runtime.showModelManager() }
-                Text("Install a shape model to generate")
+                actionPill(getModelTitle, "arrow.down.circle", fill: .gray) { getShapeModel() }
+                Text(project.inputMode.isMultiView ? "Multi-view input needs the Hunyuan3D-2mv model"
+                                                   : "Install a shape model to generate")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
@@ -547,6 +595,8 @@ struct ProjectDetailView: View {
             // right after a run finishes, or when switching to another project.
             if objectLoading {
                 statusPill("Loading object…", detail: nil, fraction: nil)
+            } else if let r = runtime.lastShapeReport[project.id] {
+                runReport(r)
             }
         case .failed(let stage, let message):
             FailurePill(title: "Couldn't generate — \(stage)", message: message, stage: stage,
@@ -563,13 +613,38 @@ struct ProjectDetailView: View {
         }
     }
 
+    /// Time + peak memory of the run that just finished (bottom-left, unobtrusive).
+    private func runReport(_ r: ShapeRunReport) -> some View {
+        VStack {
+            Spacer()
+            HStack {
+                Label(String(format: "%.0f s · peak %.1f GB%@%@", r.totalSeconds, Double(r.peakMLXBytes) / 1e9,
+                             r.views > 1 ? " · \(r.views) views" : "", r.lowMemory ? " · low-memory" : ""),
+                      systemImage: "gauge.with.dots.needle.33percent")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(.ultraThinMaterial, in: Capsule())
+                Spacer()
+            }
+            .padding(12)
+        }
+        .help("Engine time and MLX peak memory of the last run")
+    }
+
     private func statusPill(_ label: String, detail: String?, fraction: Double?) -> some View {
         VStack {
             Spacer()
             VStack(spacing: 8) {
-                Text(detail.map { "\(label) \($0)" } ?? label)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                    let started = runtime.shapeStartedAt[project.id]
+                    let elapsed = shapeJob.isRunning ? started.map { Int(ctx.date.timeIntervalSince($0)) } : nil
+                    Text((detail.map { "\(label) \($0)" } ?? label)
+                         + (elapsed.map { String(format: " · %d:%02d", $0 / 60, $0 % 60) } ?? ""))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
                 SmoothProgressBar(fraction: fraction)
                     .frame(width: 200, height: 4)
             }

@@ -25,9 +25,7 @@ final class ProjectStore {
     /// `rootDir` defaults to Application Support; tests inject a temp directory for
     /// isolation (nothing else varies by root).
     init(rootDir: URL? = nil) {
-        self.rootDir = rootDir ?? FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Modelr", isDirectory: true)
+        self.rootDir = rootDir ?? AppPaths.root
         try? FileManager.default.createDirectory(at: projectsDir, withIntermediateDirectories: true)
         load()
     }
@@ -152,8 +150,9 @@ final class ProjectStore {
         let toRemove = projects[i].generations.filter { $0.id == genID || $0.sourceShapeID == genID }
         let removedIDs = Set(toRemove.map { $0.id })
         func fileNames(_ gen: Generation) -> [String] {
-            [gen.meshFileName, gen.inputFileName, gen.sourceFileName, gen.maskFileName,
-             gen.paintedMeshFileName, gen.paintedTextureFileName, gen.paintedMRFileName]
+            ([gen.meshFileName, gen.inputFileName, gen.sourceFileName, gen.maskFileName,
+              gen.paintedMeshFileName, gen.paintedTextureFileName, gen.paintedMRFileName]
+                + (gen.viewFilesRaw.map { Array($0.values) } ?? []))
                 .compactMap { $0 }.filter { !$0.isEmpty }
         }
         // Paint versions share their input/source/mask snapshots with the shape they
@@ -181,6 +180,25 @@ final class ProjectStore {
               let gen = projects[i].generations.first(where: { $0.id == genID }) else { return }
         let dir = folder(for: id)
         let fm = FileManager.default
+        // A multi-view version restores its views into Multi View (editable, regenerable).
+        if let viewFiles = gen.viewFilesRaw, !viewFiles.isEmpty {
+            for old in projects[i].viewImages.values { try? fm.removeItem(at: dir.appendingPathComponent(old)) }
+            var map: [ViewSide: String] = [:]
+            for (raw, name) in viewFiles {
+                guard let side = ViewSide(rawValue: raw) else { continue }
+                let dest = "view_\(raw)_\(UUID().uuidString.prefix(8)).png"
+                if (try? fm.copyItem(at: dir.appendingPathComponent(name), to: dir.appendingPathComponent(dest))) != nil {
+                    map[side] = dest
+                }
+            }
+            projects[i].viewImages = map
+            if !projects[i].inputMode.isMultiView { projects[i].singleModelRaw = projects[i].shapeModel.rawValue }
+            projects[i].inputMode = .multiView
+            projects[i].shapeModel = .multiview
+            inputVersions[id, default: 0] += 1
+            save()
+            return
+        }
         clearInputFiles(in: dir)   // clears working input/source/mask, not the gen_* snapshots
 
         if let srcName = gen.sourceFileName, fm.fileExists(atPath: dir.appendingPathComponent(srcName).path) {
@@ -242,8 +260,182 @@ final class ProjectStore {
 
     func setShapeModel(_ model: ShapeModel, for id: Project.ID) {
         guard let i = projects.firstIndex(where: { $0.id == id }) else { return }
+        guard ShapeModel.compatible(with: projects[i].inputMode).contains(model) else { return }
         projects[i].shapeModel = model
         save()
+    }
+
+    // MARK: - input modes (single / multi view / image sheet)
+
+    /// Switch input mode and keep the shape model compatible: multi-view modes select the
+    /// multi-view checkpoint (remembering the single-view choice), and returning to Single View
+    /// restores it.
+    func setInputMode(_ mode: InputMode, for id: Project.ID) {
+        guard let i = projects.firstIndex(where: { $0.id == id }), projects[i].inputMode != mode else { return }
+        let was = projects[i].inputMode
+        projects[i].inputMode = mode
+        if mode.isMultiView {
+            if !was.isMultiView { projects[i].singleModelRaw = projects[i].shapeModel.rawValue }
+            projects[i].shapeModel = .multiview
+        } else if projects[i].shapeModel == .multiview, let prev = projects[i].singleModelRaw {
+            projects[i].shapeModel = ShapeModel(legacyRaw: prev)
+        }
+        if projects[i].advancedMode { projects[i].stepsRaw = projects[i].effectiveShapeModel.defaultSteps }
+        save()
+    }
+
+    func setLowMemory(_ on: Bool?, for id: Project.ID) {
+        guard let i = projects.firstIndex(where: { $0.id == id }) else { return }
+        projects[i].lowMemory = on
+        save()
+    }
+
+    func viewImageURL(_ side: ViewSide, for project: Project) -> URL? {
+        guard let name = project.activeViewImages[side] else { return nil }
+        let url = folder(for: project.id).appendingPathComponent(name)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// The conditioning views of the next run, in model order.
+    func shapeViewURLs(for project: Project) -> [(side: ViewSide, url: URL)] {
+        ViewSide.allCases.compactMap { s in viewImageURL(s, for: project).map { (s, $0) } }
+    }
+
+    /// Whether the project has the input its mode needs to generate.
+    func hasShapeInput(_ project: Project) -> Bool {
+        project.inputMode == .single ? imageURL(for: project) != nil : !shapeViewURLs(for: project).isEmpty
+    }
+
+    /// The image representing the project (single input, else the front / first view).
+    func representativeImageURL(for project: Project) -> URL? {
+        if project.inputMode == .single { return imageURL(for: project) }
+        return shapeViewURLs(for: project).first?.url ?? imageURL(for: project)
+    }
+
+    /// Import one Multi View reference image. Opaque images get a Vision background cutout
+    /// (the model expects an isolated object; transparent PNGs are used as-is).
+    func setViewImage(fromURL src: URL, side: ViewSide, for id: Project.ID) {
+        guard let cg = BackgroundRemover.loadCGImage(src) else {
+            importErrors[id] = "Couldn't read \(src.lastPathComponent)."; return
+        }
+        setViewImage(cg, side: side, for: id)
+    }
+
+    func setViewImage(_ image: CGImage, side: ViewSide, for id: Project.ID, cutout: Bool = true) {
+        guard let i = projects.firstIndex(where: { $0.id == id }) else { return }
+        let dir = folder(for: id)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var data: Data?
+        if cutout, !Self.hasTransparency(image), let mask = BackgroundRemover.visionMask(for: image) {
+            data = BackgroundRemover.cutoutPNG(original: image, mask: mask)
+        }
+        guard let png = data ?? BackgroundRemover.pngData(image) else {
+            importErrors[id] = "Couldn't process the \(side.rawValue) view."; return
+        }
+        let name = "view_\(side.rawValue)_\(UUID().uuidString.prefix(8)).png"
+        do { try png.write(to: dir.appendingPathComponent(name)) } catch {
+            importErrors[id] = "Couldn't save the \(side.rawValue) view: \(error.localizedDescription)"; return
+        }
+        var views = projects[i].viewImages
+        if let old = views[side] { try? FileManager.default.removeItem(at: dir.appendingPathComponent(old)) }
+        views[side] = name
+        projects[i].viewImages = views
+        importErrors[id] = nil
+        inputVersions[id, default: 0] += 1
+        save()
+    }
+
+    func removeViewImage(_ side: ViewSide, for id: Project.ID) {
+        guard let i = projects.firstIndex(where: { $0.id == id }) else { return }
+        var views = projects[i].viewImages
+        if let old = views.removeValue(forKey: side) {
+            try? FileManager.default.removeItem(at: folder(for: id).appendingPathComponent(old))
+        }
+        projects[i].viewImages = views
+        inputVersions[id, default: 0] += 1
+        save()
+    }
+
+    /// Move a Multi View image to another slot, swapping with whatever is there (reordering).
+    func moveViewImage(_ from: ViewSide, to: ViewSide, for id: Project.ID) {
+        guard from != to, let i = projects.firstIndex(where: { $0.id == id }) else { return }
+        var views = projects[i].viewImages
+        let a = views[from], b = views[to]
+        views[to] = a; views[from] = b
+        projects[i].viewImages = views
+        inputVersions[id, default: 0] += 1
+        save()
+    }
+
+    /// Import an image sheet (the split itself is computed by SheetSplitter, app side).
+    func setSheetImage(fromURL src: URL, for id: Project.ID) -> URL? {
+        guard let i = projects.firstIndex(where: { $0.id == id }) else { return nil }
+        let dir = folder(for: id)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let ext = src.pathExtension.isEmpty ? "png" : src.pathExtension.lowercased()
+        let dest = dir.appendingPathComponent("sheet_\(UUID().uuidString.prefix(8)).\(ext)")
+        do { try FileManager.default.copyItem(at: src, to: dest) } catch {
+            importErrors[id] = "Couldn't import the sheet: \(error.localizedDescription)"; return nil
+        }
+        if let old = projects[i].sheetImageName { try? FileManager.default.removeItem(at: dir.appendingPathComponent(old)) }
+        projects[i].sheetImageName = dest.lastPathComponent
+        projects[i].sheetRegions = []
+        clearSheetViews(i)
+        save()
+        return dest
+    }
+
+    func setSheetImage(_ image: NSImage, for id: Project.ID) -> URL? {
+        guard let png = image.pngData() else { importErrors[id] = "Unsupported image."; return nil }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("modelr_sheet_\(UUID().uuidString).png")
+        guard (try? png.write(to: tmp)) != nil else { return nil }
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        return setSheetImage(fromURL: tmp, for: id)
+    }
+
+    func sheetImageURL(for project: Project) -> URL? {
+        guard let name = project.sheetImageName else { return nil }
+        let url = folder(for: project.id).appendingPathComponent(name)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// Store the sheet layout + crop regions and the per-view images extracted from them.
+    func applySheetSplit(grid: SheetGrid, regions: [SheetRegion], views: [ViewSide: Data], for id: Project.ID) {
+        guard let i = projects.firstIndex(where: { $0.id == id }) else { return }
+        let dir = folder(for: id)
+        clearSheetViews(i)
+        var map: [ViewSide: String] = [:]
+        for (side, data) in views {
+            let name = "sheetview_\(side.rawValue)_\(UUID().uuidString.prefix(8)).png"
+            if (try? data.write(to: dir.appendingPathComponent(name))) != nil { map[side] = name }
+        }
+        projects[i].sheetGrid = grid
+        projects[i].sheetRegions = regions
+        projects[i].sheetViewImages = map
+        inputVersions[id, default: 0] += 1
+        save()
+    }
+
+    private func clearSheetViews(_ i: Int) {
+        let dir = folder(for: projects[i].id)
+        for name in projects[i].sheetViewImages.values { try? FileManager.default.removeItem(at: dir.appendingPathComponent(name)) }
+        projects[i].sheetViewImages = [:]
+    }
+
+    static func hasTransparency(_ image: CGImage) -> Bool {
+        switch image.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast: return false
+        default: break
+        }
+        let w = min(image.width, 256), h = min(image.height, 256)
+        var buf = [UInt8](repeating: 0, count: w * h * 4)
+        guard let ctx = CGContext(data: &buf, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        var n = 0
+        for k in Swift.stride(from: 3, to: buf.count, by: 4) where buf[k] < 128 { n += 1 }
+        return n > (w * h) / 100
     }
 
     func setPaintModel(_ model: PaintModel, for id: Project.ID) {
@@ -463,11 +655,15 @@ final class ProjectStore {
         let seed: UInt64
         let removeBackground: Bool
         let startedAt: Date
+        var inputMode: InputMode = .single
+        /// Snapshotted conditioning views (multi-view modes), model order.
+        var views: [(side: ViewSide, url: URL)] = []
     }
 
     enum StagingError: LocalizedError {
         case projectMissing
         case noInputImage
+        case noViews
         case noShapeMesh
         case snapshotFailed(String)
 
@@ -475,6 +671,7 @@ final class ProjectStore {
             switch self {
             case .projectMissing: return "The project no longer exists."
             case .noInputImage: return "Add an image first."
+            case .noViews: return "Add at least one reference view first."
             case .noShapeMesh: return "Generate a shape before painting."
             case .snapshotFailed(let what): return "Couldn't snapshot \(what) for this run."
             }
@@ -487,7 +684,10 @@ final class ProjectStore {
         guard let project = projects.first(where: { $0.id == id }) else {
             throw StagingError.projectMissing
         }
-        guard let image = imageURL(for: project) else { throw StagingError.noInputImage }
+        let views = shapeViewURLs(for: project)
+        let multi = project.inputMode.isMultiView
+        if multi && views.isEmpty { throw StagingError.noViews }
+        guard let image = multi ? views.first?.url : imageURL(for: project) else { throw StagingError.noInputImage }
         let settings = project.resolvedSettings
 
         let genID = UUID()
@@ -500,6 +700,18 @@ final class ProjectStore {
             try FileManager.default.copyItem(at: image, to: genInput)
         } catch {
             throw StagingError.snapshotFailed("the input image")
+        }
+        // Multi-view: snapshot every view (the representative input above is the front / first).
+        var genViews: [(side: ViewSide, url: URL)] = []
+        if multi {
+            for v in views {
+                let snap = dir.appendingPathComponent("gen_\(genID.uuidString)_view_\(v.side.rawValue).png")
+                try? FileManager.default.removeItem(at: snap)
+                do { try FileManager.default.copyItem(at: v.url, to: snap) } catch {
+                    throw StagingError.snapshotFailed("the \(v.side.rawValue) view")
+                }
+                genViews.append((v.side, snap))
+            }
         }
 
         // Snapshot the source + mask too, so this version's image can be re-edited.
@@ -520,14 +732,15 @@ final class ProjectStore {
 
         clearStreamFiles(for: id)
         return StagedShapeRun(project: id, genID: genID, mesh: output, input: genInput,
-                              source: genSource, mask: genMask, settings: settings,
+                              source: multi ? nil : genSource, mask: multi ? nil : genMask, settings: settings,
                               seed: settings.seed ?? UInt64.random(in: 0..<UInt64(UInt32.max)),
-                              removeBackground: project.removeBackground, startedAt: Date())
+                              removeBackground: project.removeBackground, startedAt: Date(),
+                              inputMode: project.inputMode, views: genViews)
     }
 
     /// Turn a finished run into a saved generation, selected for viewing.
     /// Returns an error message (and cleans up) if the output is unusable.
-    func commitShapeRun(_ staged: StagedShapeRun) -> String? {
+    func commitShapeRun(_ staged: StagedShapeRun, peakMemoryBytes: Int? = nil) -> String? {
         guard let i = projects.firstIndex(where: { $0.id == staged.project }) else {
             discardShapeRun(staged)
             return "The project no longer exists."
@@ -548,7 +761,11 @@ final class ProjectStore {
                              guidanceRaw: s.guidance, octreeRaw: s.octree,
                              seedRaw: staged.seed,
                              sourceFileName: staged.source?.lastPathComponent,
-                             maskFileName: staged.mask?.lastPathComponent)
+                             maskFileName: staged.mask?.lastPathComponent,
+                             inputModeRaw: staged.inputMode.rawValue,
+                             viewFilesRaw: staged.views.isEmpty ? nil
+                                : Dictionary(uniqueKeysWithValues: staged.views.map { ($0.side.rawValue, $0.url.lastPathComponent) }),
+                             peakMemoryBytes: peakMemoryBytes)
         projects[i].generations.append(gen)
         projects[i].selectedGenerationID = gen.id
         projects[i].outputMeshName = nil
@@ -558,7 +775,7 @@ final class ProjectStore {
 
     /// Drop a staged run's files (cancelled / failed) so they don't accumulate.
     func discardShapeRun(_ staged: StagedShapeRun) {
-        for url in [staged.mesh, staged.input, staged.source, staged.mask].compactMap({ $0 }) {
+        for url in [staged.mesh, staged.input, staged.source, staged.mask].compactMap({ $0 }) + staged.views.map(\.url) {
             try? FileManager.default.removeItem(at: url)
         }
         clearStreamFiles(for: staged.project)
@@ -779,8 +996,9 @@ final class ProjectStore {
             guard let items = try? fm.contentsOfDirectory(atPath: dir.path) else { continue }
             var referenced = Set<String>()
             for gen in project.generations {
-                for name in [gen.meshFileName, gen.inputFileName, gen.sourceFileName, gen.maskFileName,
-                             gen.paintedMeshFileName, gen.paintedTextureFileName, gen.paintedMRFileName]
+                for name in ([gen.meshFileName, gen.inputFileName, gen.sourceFileName, gen.maskFileName,
+                              gen.paintedMeshFileName, gen.paintedTextureFileName, gen.paintedMRFileName]
+                    + (gen.viewFilesRaw.map { Array($0.values) } ?? []))
                     .compactMap({ $0 }).filter({ !$0.isEmpty }) {
                     referenced.insert(name)
                 }

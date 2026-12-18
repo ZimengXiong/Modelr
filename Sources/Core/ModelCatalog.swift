@@ -1,9 +1,11 @@
 import Foundation
 
-/// The four installable models (DESIGN.md §2).
+/// The installable models (DESIGN.md §2): four core slots + the multi-view shape model.
 enum ModelID: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
     case shapeSmall = "shape-small"
     case shapeLarge = "shape-large"
+    /// Hunyuan3D-2mv turbo (1.1B distilled): 1–4 tagged reference views.
+    case shapeMultiview = "shape-mv"
     case paintSmall = "paint-small"
     case paintLarge = "paint-large"
 
@@ -14,7 +16,7 @@ enum ModelID: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
 
     var kind: EngineKind {
         switch self {
-        case .shapeSmall, .shapeLarge: return .shape
+        case .shapeSmall, .shapeLarge, .shapeMultiview: return .shape
         case .paintSmall, .paintLarge: return .paint
         }
     }
@@ -37,13 +39,17 @@ struct CatalogModel: Sendable {
     /// Pinned revision; nil resolves to `main` until the upload pins a commit.
     let revision: String?
     let files: [CatalogFile]
+    /// Subfolder inside the HF repo that holds `files` (official multi-model repos such as
+    /// tencent/Hunyuan3D-2mv); the local install dir mirrors only the subfolder's contents.
+    var remoteSubfolder: String? = nil
 
     var totalBytes: Int64 { files.reduce(0) { $0 + $1.bytes } }
 
     /// Resolve the download URL for one file.
     func remoteURL(for file: CatalogFile) -> URL {
         let rev = revision ?? "main"
-        return URL(string: "https://huggingface.co/\(repo)/resolve/\(rev)/\(file.path)?download=true")!
+        let path = remoteSubfolder.map { "\($0)/\(file.path)" } ?? file.path
+        return URL(string: "https://huggingface.co/\(repo)/resolve/\(rev)/\(path)?download=true")!
     }
 }
 
@@ -56,9 +62,34 @@ struct CatalogModel: Sendable {
 ///
 ///     swift scripts/gen_catalog.swift model_manifest.json
 ///
-/// and replace the `all` array below with its output.
+/// and replace the `generated` array below with its output. Models served straight from
+/// upstream repos (not from the generated manifest) live in `handMaintained`.
 enum ModelCatalog {
-    static let all: [CatalogModel] = [
+    /// Every model, in `ModelID.allCases` order (the model manager's row order).
+    static let all: [CatalogModel] = (generated + handMaintained).sorted {
+        ModelID.allCases.firstIndex(of: $0.id)! < ModelID.allCases.firstIndex(of: $1.id)!
+    }
+
+    static let handMaintained: [CatalogModel] = [
+        // The official Tencent checkpoint, used as-is: fp16 safetensors with the same tensor
+        // names/shapes as 2.0-turbo (verified by parity/inspect_mv_checkpoint.py), so no MLX
+        // conversion is needed. Sizes + sha256 are the HF LFS digests at the pinned commit.
+        CatalogModel(
+            id: .shapeMultiview,
+            displayName: "Shape · Multi-view",
+            detail: "Hunyuan3D 2mv turbo · 1.1B distilled · 1–4 reference views",
+            repo: "tencent/Hunyuan3D-2mv",
+            revision: "3a761b539b29fe4ff64714813aa9560fd66f5de0",
+            files: [
+                CatalogFile(path: "config.yaml", bytes: 1_667,
+                            sha256: "4d9d7b21dd0669efd0a8da6024ecce28619b45a4ca5f3ea1394a54b3d38698f5"),
+                CatalogFile(path: "model.fp16.safetensors", bytes: 4_930_777_530,
+                            sha256: "172d7a989b99f66af760da0080d8c6f6350c72609536cf0c55b87a4afa574e45"),
+            ],
+            remoteSubfolder: "hunyuan3d-dit-v2-mv-turbo"),
+    ]
+
+    static let generated: [CatalogModel] = [
         CatalogModel(
             id: .shapeSmall,
             displayName: "Shape · Small",
@@ -129,6 +160,34 @@ enum ModelCatalog {
             ]),
     ]
 
+    /// Existing on-disk copies of a catalog file that a download can reuse (size-checked by the
+    /// caller, hash-verified afterwards): the other Modelr build's slot (release ↔ dev), the
+    /// Hugging Face hub cache for official repos, and `$MODELR_WEIGHTS_SEARCH` (colon-separated
+    /// dirs holding `<slug>/<file>` or `<file>`). Never modifies the sources (hard link or copy).
+    static func localCandidates(_ id: ModelID, _ file: CatalogFile) -> [URL] {
+        let fm = FileManager.default
+        let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        var out: [URL] = []
+        for name in ["Modelr", "Modelr-Dev"] where name != AppPaths.dataDirName {
+            out.append(support.appendingPathComponent("\(name)/models/\(id.slug)/\(file.path)"))
+        }
+        let m = model(id)
+        let hub = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent(".cache/huggingface/hub/models--\(m.repo.replacingOccurrences(of: "/", with: "--"))/snapshots")
+        if let snaps = try? fm.contentsOfDirectory(at: hub, includingPropertiesForKeys: nil) {
+            for snap in snaps {
+                let base = m.remoteSubfolder.map { snap.appendingPathComponent($0) } ?? snap
+                out.append(base.appendingPathComponent(file.path).resolvingSymlinksInPath())
+            }
+        }
+        for dir in (ProcessInfo.processInfo.environment["MODELR_WEIGHTS_SEARCH"] ?? "").split(separator: ":") {
+            let d = URL(fileURLWithPath: String(dir), isDirectory: true)
+            out.append(d.appendingPathComponent("\(id.slug)/\(file.path)"))
+            out.append(d.appendingPathComponent(file.path))
+        }
+        return out
+    }
+
     static func model(_ id: ModelID) -> CatalogModel {
         all.first { $0.id == id }!
     }
@@ -139,8 +198,9 @@ enum ModelCatalog {
     static let fastStart: Set<ModelID> = [.shapeSmall, .paintSmall]
     /// Best quality: large pair (~13.6 GB).
     static let bestQuality: Set<ModelID> = [.shapeLarge, .paintLarge]
-    /// Everything (~21.3 GB).
-    static let everything: Set<ModelID> = Set(ModelID.allCases)
+    /// Everything (~21.3 GB): the four core slots. The multi-view model is an optional extra
+    /// installed from Settings → Models (or on first use of Multi View / Image Sheet).
+    static let everything: Set<ModelID> = [.shapeSmall, .shapeLarge, .paintSmall, .paintLarge]
 
     static func totalBytes(of models: Set<ModelID>) -> Int64 {
         models.reduce(0) { $0 + model($1).totalBytes }

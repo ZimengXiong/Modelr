@@ -84,7 +84,7 @@ struct ProjectRow: View {
     @State private var thumb: NSImage?
 
     private var thumbKey: String {
-        "\(store.imageURL(for: project)?.path ?? "none")#\(store.inputVersion(project.id))"
+        "\(store.representativeImageURL(for: project)?.path ?? "none")#\(store.inputVersion(project.id))"
     }
 
     var body: some View {
@@ -110,7 +110,7 @@ struct ProjectRow: View {
         .task(id: thumbKey) {
             let key = thumbKey as NSString
             if let cached = Self.cache.object(forKey: key) { thumb = cached; return }
-            let url = store.imageURL(for: project)
+            let url = store.representativeImageURL(for: project)
             let img = await Task.detached(priority: .utility) { Self.loadThumb(url) }.value
             if let img { Self.cache.setObject(img, forKey: key) }
             if !Task.isCancelled { thumb = img }
@@ -178,7 +178,8 @@ struct ProjectRow: View {
     }
 
     private var subtitle: String {
-        var s = project.shapeModel.label
+        var s = project.effectiveShapeModel.label
+        if project.inputMode != .single { s = "\(project.inputMode.label) · " + s }
         if project.quantization != .full { s += " · \(project.quantization.label)" }
         return s
     }

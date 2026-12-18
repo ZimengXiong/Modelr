@@ -1,9 +1,92 @@
 import Foundation
 
+/// How a project feeds the shape model.
+enum InputMode: String, CaseIterable, Identifiable, Codable {
+    /// One image (the original workflow).
+    case single
+    /// Up to four separately uploaded reference views.
+    case multiView
+    /// One image holding up to four views, split into per-view crops.
+    case sheet
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .single: return "Single View"
+        case .multiView: return "Multi View"
+        case .sheet: return "Image Sheet"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .single: return "photo"
+        case .multiView: return "square.grid.2x2"
+        case .sheet: return "rectangle.split.2x2"
+        }
+    }
+    var isMultiView: Bool { self != .single }
+}
+
+/// The four reference views of Hunyuan3D-2mv, in the model's index order
+/// (front 0, left 1, back 2, right 3). "Left" is the view in which the object's
+/// front points to the left of the image (the object turned 90° clockwise seen from
+/// above), "right" the opposite.
+enum ViewSide: String, CaseIterable, Identifiable, Codable, Comparable {
+    case front, left, back, right
+
+    var id: String { rawValue }
+    var label: String { rawValue.capitalized }
+    var index: Int { ViewSide.allCases.firstIndex(of: self)! }
+    var hint: String {
+        switch self {
+        case .front: return "Facing the camera"
+        case .left: return "Its front points left"
+        case .back: return "Seen from behind"
+        case .right: return "Its front points right"
+        }
+    }
+    static func < (a: ViewSide, b: ViewSide) -> Bool { a.index < b.index }
+}
+
+/// Sheet grid layout (rows × columns).
+enum SheetGrid: String, CaseIterable, Identifiable, Codable {
+    case grid2x2 = "2x2", row1x4 = "1x4", column4x1 = "4x1"
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .grid2x2: return "2 × 2"
+        case .row1x4: return "1 × 4"
+        case .column4x1: return "4 × 1"
+        }
+    }
+}
+
+/// One crop region of an image sheet, in source-image pixels (top-left origin), and the
+/// view it is assigned to (nil = unused cell).
+struct SheetRegion: Codable, Hashable, Identifiable {
+    var id: Int
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+    var sideRaw: String?
+    var detectedText: String?
+
+    var side: ViewSide? {
+        get { sideRaw.flatMap(ViewSide.init(rawValue:)) }
+        set { sideRaw = newValue?.rawValue }
+    }
+    var rect: CGRect {
+        get { CGRect(x: x, y: y, width: width, height: height) }
+        set { x = newValue.minX; y = newValue.minY; width = newValue.width; height = newValue.height }
+    }
+}
+
 /// The shape checkpoint to generate with (DESIGN.md §2): Small = 2mini (0.6B,
-/// 30-step CFG), Large = 2.0-turbo (1.1B distilled, 8-step consistency).
+/// 30-step CFG), Large = 2.0-turbo (1.1B distilled, 8-step consistency),
+/// Multi-view = 2mv turbo (1.1B distilled, 1–4 reference views, 5-step consistency).
 enum ShapeModel: String, CaseIterable, Identifiable {
-    case small, large
+    case small, large, multiview
 
     var id: String { rawValue }
 
@@ -11,6 +94,7 @@ enum ShapeModel: String, CaseIterable, Identifiable {
         switch self {
         case .small: return "Small"
         case .large: return "Large"
+        case .multiview: return "Multi-view"
         }
     }
 
@@ -18,6 +102,7 @@ enum ShapeModel: String, CaseIterable, Identifiable {
         switch self {
         case .small: return "2mini · 0.6B · fastest"
         case .large: return "2.0 turbo · 1.1B · best detail"
+        case .multiview: return "2mv turbo · 1.1B · 1–4 views"
         }
     }
 
@@ -25,6 +110,7 @@ enum ShapeModel: String, CaseIterable, Identifiable {
         switch self {
         case .small: return .shapeSmall
         case .large: return .shapeLarge
+        case .multiview: return .shapeMultiview
         }
     }
 
@@ -33,7 +119,14 @@ enum ShapeModel: String, CaseIterable, Identifiable {
         switch self {
         case .small: return 30
         case .large: return 8
+        case .multiview: return 5
         }
+    }
+
+    /// Models usable with an input mode: multi-view inputs need the 2mv checkpoint; a single
+    /// image works with every model (2mv conditions it as the front view).
+    static func compatible(with mode: InputMode) -> [ShapeModel] {
+        mode.isMultiView ? [.multiview] : allCases
     }
 
     /// Migration-aware decoding: projects saved before the 2×2 lineup carry the
@@ -42,6 +135,7 @@ enum ShapeModel: String, CaseIterable, Identifiable {
         switch legacyRaw {
         case "small", "mini", "miniTurbo": self = .small
         case "large", "standard", "standardTurbo": self = .large
+        case "multiview": self = .multiview
         default: self = .small
         }
     }
@@ -139,6 +233,7 @@ enum QualityPreset: String, CaseIterable, Identifiable {
         switch model {
         case .small: return [12, 20, 30, 40, 50][index]
         case .large: return [4, 6, 8, 10, 12][index]
+        case .multiview: return [4, 5, 6, 8, 10][index]
         }
     }
 
@@ -170,6 +265,9 @@ struct RunSettings {
     let guidance: Double
     let octree: Int
     let seed: UInt64?
+    /// Drop the image encoder after conditioning + smaller decode chunks (16 GB Macs).
+    /// nil = automatic (enabled when free memory is below the run's estimate).
+    var lowMemory: Bool? = nil
 }
 
 /// Normal-mode paint quality ladder (one slider): bundles render res, diffusion
@@ -275,6 +373,17 @@ struct Project: Identifiable, Codable, Hashable {
     var paintSuperresRaw: Bool?
     var paintFacesRaw: Int?
     var paintSeedRaw: UInt64?
+    var inputModeRaw: String?
+    /// Processed per-view conditioning images (view → file name in the project folder).
+    var viewImagesRaw: [String: String]?
+    var sheetImageName: String?
+    var sheetGridRaw: String?
+    var sheetRegionsRaw: [SheetRegion]?
+    /// The single-view model to restore when leaving a multi-view mode.
+    /// Views extracted from the image sheet (view → file name), kept apart from the Multi View uploads.
+    var sheetViewImagesRaw: [String: String]?
+    var singleModelRaw: String?
+    var lowMemoryRaw: Bool?
 
     init(id: UUID = UUID(), name: String, createdAt: Date = Date()) {
         self.id = id
@@ -285,6 +394,54 @@ struct Project: Identifiable, Codable, Hashable {
     var removeBackground: Bool {
         get { removeBackgroundRaw ?? false }
         set { removeBackgroundRaw = newValue }
+    }
+
+    var inputMode: InputMode {
+        get { inputModeRaw.flatMap(InputMode.init(rawValue:)) ?? .single }
+        set { inputModeRaw = newValue.rawValue }
+    }
+
+    /// Assigned views (multi-view and sheet modes) → processed image file names.
+    var viewImages: [ViewSide: String] {
+        get {
+            var out: [ViewSide: String] = [:]
+            for (k, v) in viewImagesRaw ?? [:] { if let s = ViewSide(rawValue: k) { out[s] = v } }
+            return out
+        }
+        set { viewImagesRaw = Dictionary(uniqueKeysWithValues: newValue.map { ($0.key.rawValue, $0.value) }) }
+    }
+
+    var sheetViewImages: [ViewSide: String] {
+        get {
+            var out: [ViewSide: String] = [:]
+            for (k, v) in sheetViewImagesRaw ?? [:] { if let s = ViewSide(rawValue: k) { out[s] = v } }
+            return out
+        }
+        set { sheetViewImagesRaw = Dictionary(uniqueKeysWithValues: newValue.map { ($0.key.rawValue, $0.value) }) }
+    }
+
+    /// The views the next run conditions on (by mode).
+    var activeViewImages: [ViewSide: String] {
+        switch inputMode {
+        case .single: return [:]
+        case .multiView: return viewImages
+        case .sheet: return sheetViewImages
+        }
+    }
+
+    var sheetGrid: SheetGrid? {
+        get { sheetGridRaw.flatMap(SheetGrid.init(rawValue:)) }
+        set { sheetGridRaw = newValue?.rawValue }
+    }
+    var sheetRegions: [SheetRegion] {
+        get { sheetRegionsRaw ?? [] }
+        set { sheetRegionsRaw = newValue }
+    }
+
+    /// nil = automatic low-memory mode.
+    var lowMemory: Bool? {
+        get { lowMemoryRaw }
+        set { lowMemoryRaw = newValue }
     }
 
     /// All saved generations, oldest → newest.
@@ -342,14 +499,19 @@ struct Project: Identifiable, Codable, Hashable {
     }
 
     /// Effective run parameters from the current mode (normal preset or advanced fields).
+    /// Multi-view input modes always resolve to the multi-view checkpoint.
+    var effectiveShapeModel: ShapeModel { inputMode.isMultiView ? .multiview : shapeModel }
+
     var resolvedSettings: RunSettings {
+        let model = effectiveShapeModel
         if advancedMode {
-            return RunSettings(model: shapeModel, quant: quantization, steps: steps,
-                               guidance: guidance, octree: octree, seed: seed)
+            return RunSettings(model: model, quant: quantization,
+                               steps: stepsRaw ?? model.defaultSteps,
+                               guidance: guidance, octree: octree, seed: seed, lowMemory: lowMemory)
         }
         let p = quality
-        return RunSettings(model: shapeModel, quant: .int8, steps: p.steps(for: shapeModel),
-                           guidance: 5.0, octree: p.octree, seed: nil)
+        return RunSettings(model: model, quant: .int8, steps: p.steps(for: model),
+                           guidance: 5.0, octree: p.octree, seed: nil, lowMemory: lowMemory)
     }
 
     // MARK: paint config
@@ -428,6 +590,9 @@ struct Generation: Identifiable, Codable, Hashable {
     var paintFacesRaw: Int? = nil
     var paintSuperresRaw: Bool? = nil
     var paintSeedRaw: UInt64? = nil     // the seed this paint run actually used
+    var inputModeRaw: String? = nil     // single / multiView / sheet
+    var viewFilesRaw: [String: String]? = nil  // multi-view snapshots (view → file)
+    var peakMemoryBytes: Int? = nil     // engine-measured MLX peak for this run
 
     var kind: GenerationKind { GenerationKind(rawValue: kindRaw ?? "shape") ?? .shape }
     var isPainted: Bool { kind == .paint }
