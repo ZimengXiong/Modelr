@@ -12,6 +12,16 @@ struct PaintSettingsPopover: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             if let project = store.project(projectID) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("Paint after Generate", isOn: Binding(
+                        get: { project.autoPaint },
+                        set: { store.setAutoPaint($0, for: projectID) }))
+                        .toggleStyle(.switch)
+                        .fontWeight(.semibold)
+                    Text("Texture every new shape automatically. Off = shape only, for 3D printing.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Divider()
                 modelPicker(project)
                 Divider()
                 if project.paintAdvanced {

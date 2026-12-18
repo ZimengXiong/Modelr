@@ -164,8 +164,6 @@ struct ProjectDetailView: View {
                 MeshViewer(content: textured)
             }
             paintStatusOverlay
-            exportOverlay(meshURL: paintExportSource?.mesh, texture: paintExportSource?.texture,
-                          metallicRoughness: paintExportSource?.mr)
         }
     }
 
@@ -268,10 +266,11 @@ struct ProjectDetailView: View {
             }
         }
 
-        // Island 2 — SHAPE: section icon + setting · | · action
+        // Island 2 — SHAPE setup: which model, and how hard it works.
         ToolbarItem(placement: .primaryAction) {
             HStack(spacing: 12) {
                 shapeModelMenu
+                Divider().frame(height: 18)
                 configButton(settingsLabel, icon: "slider.horizontal.3", disabled: shapeJob.isRunning) {
                     showSettings = true
                 }
@@ -279,37 +278,92 @@ struct ProjectDetailView: View {
                 .popover(isPresented: $showSettings, arrowEdge: .bottom) {
                     ModelSettingsPopover(projectID: project.id).environment(store)
                 }
-                Divider().frame(height: 18)
-                paintColorCheckbox
-                shapeActionButton
             }
             .padding(.horizontal, 10)
         }
 
-        // Island 3 — PAINT: same template, paint-colored action. Visible as soon as
-        // the project has an image so the pipeline is discoverable; the action is
-        // gated (with a reason tooltip) until a shape mesh exists (§5, edge states).
+        // Island 3 — PAINT setup: texture model/quality (incl. "Paint after Generate") and a
+        // manual re-paint. Without a paint model it collapses to one "Add Color" entry point.
         if store.hasShapeInput(project) || project.currentGeneration != nil {
             if #available(macOS 26.0, *) {
                 ToolbarSpacer(.fixed, placement: .primaryAction)
             }
             ToolbarItem(placement: .primaryAction) {
-                HStack(spacing: 12) {
-                    configButton(paintLabel, icon: "paintpalette", disabled: paintJob.isRunning) {
-                        showPaintSettings = true
+                paintIsland
+            }
+        }
+
+        // Island 4 — the primary actions, always last and always present: make, then take out.
+        if #available(macOS 26.0, *) {
+            ToolbarSpacer(.fixed, placement: .primaryAction)
+        }
+        ToolbarItem(placement: .primaryAction) {
+            HStack(spacing: 8) {
+                shapeActionButton
+                exportMenu
+            }
+        }
+    }
+
+    /// What Export writes: the painted mesh (+ maps) when a paint version is shown, else the
+    /// shape mesh. Nil while a run is writing a new one.
+    private var exportSource: (mesh: URL, texture: URL?, mr: URL?)? {
+        if shapeJob.isRunning || paintJob.isRunning { return nil }
+        if let painted = paintExportSource { return (painted.mesh, painted.texture, painted.mr) }
+        return store.shapeMeshURL(for: project).map { ($0, nil, nil) }
+    }
+
+    private var exportMenu: some View {
+        let source = exportSource
+        return Menu {
+            Section(source?.texture != nil ? "Painted model" : "Shape") {
+                ForEach(MeshExportFormat.allCases) { fmt in
+                    Button {
+                        if let source {
+                            startExport(meshURL: source.mesh, texture: source.texture,
+                                        metallicRoughness: source.mr, format: fmt)
+                        }
+                    } label: {
+                        Label(fmt.menuTitle, systemImage: fmt.icon)
                     }
-                    .help("Paint settings")
-                    .popover(isPresented: $showPaintSettings, arrowEdge: .bottom) {
-                        PaintSettingsPopover(projectID: project.id).environment(store)
-                    }
+                }
+            }
+        } label: {
+            Label("Export", systemImage: "square.and.arrow.up")
+                .labelStyle(.titleAndIcon)
+                .font(.callout.weight(.semibold))
+        }
+        .menuStyle(.button)
+        .buttonStyle(.bordered)
+        .controlSize(.large)
+        .fixedSize()
+        .disabled(source == nil)
+        .help(source == nil ? "Generate a shape to export it" : "Export model (STL, GLB, OBJ, PLY)")
+    }
+
+    @ViewBuilder
+    private var paintIsland: some View {
+        if anyPaintModelInstalled {
+            HStack(spacing: 12) {
+                configButton(paintLabel, icon: "paintpalette", disabled: paintJob.isRunning) {
+                    showPaintSettings = true
+                }
+                .help("Paint model, quality, and painting after every Generate")
+                .popover(isPresented: $showPaintSettings, arrowEdge: .bottom) {
+                    PaintSettingsPopover(projectID: project.id).environment(store)
+                }
+                if hasShapeMesh || paintJob.isRunning {
                     Divider().frame(height: 18)
                     paintActionButton
                 }
-                .padding(.horizontal, 10)
-                // .help on the island (not the disabled pill): macOS suppresses help
-                // tags on disabled controls, and the reason must stay discoverable.
-                .help(hasShapeMesh || paintJob.isRunning ? "" : "Generate a shape first")
             }
+            .padding(.horizontal, 10)
+        } else {
+            configButton("Add Color", icon: "paintpalette", disabled: false) {
+                runtime.showModelManager()
+            }
+            .padding(.horizontal, 10)
+            .help("Install a paint model to texture your shapes")
         }
     }
 
@@ -396,7 +450,7 @@ struct ProjectDetailView: View {
     /// Paint config summary for the toolbar (model + chosen texture quality).
     private var paintLabel: String {
         let quality = project.paintAdvanced ? "Custom" : project.paintQuality.label
-        return "\(project.paintModel.label) · \(quality)"
+        return "\(project.paintModel.label) · \(quality)" + (project.autoPaint ? " · Auto" : "")
     }
 
     private var paintPink: Color { Color(red: 0.90, green: 0.25, blue: 0.85) }
@@ -404,7 +458,13 @@ struct ProjectDetailView: View {
 
     @ViewBuilder
     private var shapeActionButton: some View {
-        if store.hasShapeInput(project) {
+        if !store.hasShapeInput(project) && !shapeJob.isRunning {
+            // Nothing to generate from yet: keep the button in place (stable toolbar), say why.
+            actionPill("Generate", "play.fill", fill: shapeBlue) {}
+                .disabled(true)
+                .opacity(0.45)
+                .help(project.inputMode == .single ? "Add an image first" : "Add at least one view first")
+        } else {
             if shapeJob.isRunning {
                 // Cancel edges exist for Preparing…Decoding only (§4.4): the
                 // button stays visible but inert during Meshing/Committing.
@@ -431,16 +491,10 @@ struct ProjectDetailView: View {
             actionPill("Stop", "stop.fill", fill: .red) { runtime.cancelPaint(project.id) }
                 .disabled(!paintJob.isCancellable)
                 .opacity(paintJob.isCancellable ? 1 : 0.45)
-        } else if !anyPaintModelInstalled {
-            actionPill("Get Models", "arrow.down.circle", fill: .gray) { runtime.showModelManager() }
-                .help("Install a paint model to texture")
         } else {
-            // Gated until a shape mesh exists; the island carries the reason tooltip
-            // (macOS hides help tags on disabled controls).
-            actionPill("Paint", "paintbrush.fill", fill: paintPink) { runtime.requestPaint(project.id) }
-                .disabled(!hasShapeMesh)
-                .opacity(hasShapeMesh ? 1 : 0.45)
-                .help(hasShapeMesh ? "Generate a texture" : "")
+            actionPill(project.currentGeneration?.kind == .paint ? "Repaint" : "Paint",
+                       "paintbrush.fill", fill: paintPink) { runtime.requestPaint(project.id) }
+                .help("Texture the current shape now")
         }
     }
 
@@ -480,8 +534,6 @@ struct ProjectDetailView: View {
                 generateCTA
             }
             statusOverlay
-            exportOverlay(meshURL: shapeJob.isRunning ? nil : store.shapeMeshURL(for: project),
-                          texture: nil)
         }
     }
 
@@ -509,43 +561,6 @@ struct ProjectDetailView: View {
     }
 
     // MARK: - Export
-
-    /// A floating export menu in the top-right of a viewport. Renders only when there's
-    /// a finished mesh to export. `texture` non-nil ⇒ GLB/OBJ embed the painted texture.
-    @ViewBuilder
-    private func exportOverlay(meshURL: URL?, texture: URL?, metallicRoughness: URL? = nil) -> some View {
-        if let meshURL {
-            VStack {
-                HStack {
-                    Spacer()
-                    Menu {
-                        ForEach(MeshExportFormat.allCases) { fmt in
-                            Button {
-                                startExport(meshURL: meshURL, texture: texture,
-                                            metallicRoughness: metallicRoughness, format: fmt)
-                            } label: {
-                                Label(fmt.menuTitle, systemImage: fmt.icon)
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 28, height: 28)
-                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .strokeBorder(.white.opacity(0.12)))
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .help("Export model (STL, GLB, OBJ, PLY)")
-                }
-                Spacer()
-            }
-            .padding(10)
-        }
-    }
 
     private func startExport(meshURL: URL, texture: URL?, metallicRoughness: URL? = nil,
                              format: MeshExportFormat) {
@@ -640,19 +655,6 @@ struct ProjectDetailView: View {
         case .paused: return "resume download"
         default: return "download \(OnboardingView.gb(ModelCatalog.model(m.modelID).totalBytes))"
         }
-    }
-
-    /// "Paint color": after a successful shape run, paint it with the selected paint model.
-    private var paintColorCheckbox: some View {
-        Toggle(isOn: Binding(get: { project.autoPaint },
-                             set: { store.setAutoPaint($0, for: project.id) })) {
-            Text("Paint color").font(.callout)
-        }
-        .toggleStyle(.checkbox)
-        .disabled(shapeJob.isRunning || paintJob.isRunning || !anyPaintModelInstalled)
-        .help(anyPaintModelInstalled
-              ? "Also paint a color texture after the shape (\(project.paintModel.label) paint model). Off = shape only, for 3D printing."
-              : "Install a paint model (Settings → Models) to paint color automatically")
     }
 
     /// What to show in the viewer: the latest streamed preview mesh while running,
