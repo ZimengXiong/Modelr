@@ -276,9 +276,10 @@ enum MeshExporter {
         // BIN buffer — concatenate the raw LE slices (already in glTF's expected byte layout),
         // 4-byte aligned by construction (12n, 12n, 8n, 12m are all multiples of 4).
         var bin = Data()
-        bin.reserveCapacity(mesh.rawVerts.count + mesh.rawNormals.count
-                            + (mesh.rawUVs?.count ?? 0) + mesh.rawFaces.count
-                            + (mesh.texturePNG?.count ?? 0) + 4)
+        let geometryBytes: Int = mesh.rawVerts.count + mesh.rawNormals.count + mesh.rawFaces.count
+        let uvBytes: Int = mesh.rawUVs?.count ?? 0
+        let textureBytes: Int = mesh.texturePNG?.count ?? 0
+        bin.reserveCapacity(geometryBytes + uvBytes + textureBytes + 4)
         let posOffset = 0
         bin.append(mesh.rawVerts)
         let norOffset = bin.count

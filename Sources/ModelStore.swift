@@ -13,9 +13,7 @@ import Foundation
 enum ModelStore {
     /// Container-side models root (created on demand).
     static var modelsRoot: URL {
-        let base = FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Modelr/models", isDirectory: true)
+        let base = AppPaths.root.appendingPathComponent("models", isDirectory: true)
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         return base
     }

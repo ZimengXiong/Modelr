@@ -5,11 +5,12 @@ options:
     macOS: "14.0"
   createIntermediateGroups: true
 
+# Development: the engine comes from the sibling Hunyuan3D-Swift checkout (the multi-view fork),
+# not the vendored Packages/ copies. `make vendor-engine` re-syncs Packages/ from it for a
+# self-contained release tree.
 packages:
-  Hy3DMLX:
-    path: Packages/Hy3DMLX
-  HunyuanPaintMLX:
-    path: Packages/HunyuanPaintMLX
+  Hunyuan3D-Swift:
+    path: ../Hunyuan3D-Swift
 
 settings:
   base:
@@ -42,9 +43,9 @@ targets:
       - Sources
       - Resources/Assets.xcassets
     dependencies:
-      - package: Hy3DMLX
+      - package: Hunyuan3D-Swift
         product: Hy3DMLX
-      - package: HunyuanPaintMLX
+      - package: Hunyuan3D-Swift
         product: HunyuanPaintMLX
     settings:
       base:
@@ -57,6 +58,14 @@ targets:
         INFOPLIST_KEY_NSHighResolutionCapable: "YES"
         COMBINE_HIDPI_IMAGES: "YES"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+      configs:
+        # The Debug (development) build is a separate app: its own bundle id (own UserDefaults)
+        # and, via AppPaths, its own data dir (Application Support/Modelr-Dev), so it never
+        # touches an installed release Modelr or its downloaded models.
+        debug:
+          PRODUCT_NAME: Modelr Dev
+          PRODUCT_BUNDLE_IDENTIFIER: com.zimeng.Modelr.dev
+          INFOPLIST_KEY_CFBundleDisplayName: Modelr Dev
 
   # Pure-logic tests: the deterministic core compiles directly into the bundle
   # (no TEST_HOST), so `xcodebuild test` runs headless — no app launch, no GPU.
