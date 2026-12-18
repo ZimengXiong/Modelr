@@ -191,15 +191,16 @@ enum ModelCatalog {
     ]
 
     /// Existing on-disk copies of a catalog file that a download can reuse (size-checked by the
-    /// caller, hash-verified afterwards): the other Modelr build's slot (release ↔ dev), the
-    /// Hugging Face hub cache for official repos, and `$MODELR_WEIGHTS_SEARCH` (colon-separated
+    /// caller, hash-verified afterwards): the default Modelr slot when `$MODELR_DATA_DIR` points
+    /// elsewhere, the Hugging Face hub cache for official repos, and `$MODELR_WEIGHTS_SEARCH` (colon-separated
     /// dirs holding `<slug>/<file>` or `<file>`). Never modifies the sources (hard link or copy).
     static func localCandidates(_ id: ModelID, _ file: CatalogFile) -> [URL] {
         let fm = FileManager.default
         let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         var out: [URL] = []
-        for name in ["Modelr", "Modelr-Dev"] where name != AppPaths.dataDirName {
-            out.append(support.appendingPathComponent("\(name)/models/\(id.slug)/\(file.path)"))
+        let shared = support.appendingPathComponent("\(AppPaths.dataDirName)/models/\(id.slug)/\(file.path)")
+        if shared.standardizedFileURL.path != AppPaths.root.appendingPathComponent("models/\(id.slug)/\(file.path)").standardizedFileURL.path {
+            out.append(shared)
         }
         let m = model(id)
         let hub = fm.homeDirectoryForCurrentUser

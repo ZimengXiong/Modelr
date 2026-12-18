@@ -2,13 +2,12 @@ DERIVED    := .derived
 XCODEBUILD := xcodebuild -project Modelr.xcodeproj -scheme Modelr \
               -derivedDataPath $(DERIVED)
 
-DEV_APP    := $(DERIVED)/Build/Products/Debug/Modelr Dev.app
+DEV_APP    := $(DERIVED)/Build/Products/Debug/Modelr.app
 ENGINE     := ../Hunyuan3D-Swift
 
 .PHONY: run build release package test smoke gen clean vendor-engine cli
 
-# Build (Debug = "Modelr Dev", bundle id com.zimeng.Modelr.dev, data in
-# ~/Library/Application Support/Modelr-Dev) and launch it next to any installed Modelr.
+# Build (Debug) and launch the app
 run: build
 	open "$(DEV_APP)"
 
@@ -50,7 +49,7 @@ test: gen
 smoke: build
 	MODELR_UI_SMOKE=1 MODELR_SMOKE_MODEL=small \
 	MODELR_SMOKE_OUT=$(CURDIR)/docs/e2e/smoke-make \
-	"$(DEV_APP)/Contents/MacOS/Modelr Dev"
+	"$(DEV_APP)/Contents/MacOS/Modelr"
 
 clean:
 	rm -rf $(DERIVED)

@@ -19,7 +19,7 @@ times below are measured in-app on an M4 Max (with mesh decimation before paint)
 | shape · multi-view | `hunyuan3d-dit-v2-mv-turbo` (1.1b, official tencent weights) | 1-4 tagged views or an image sheet | ~98 s for 3 views (M2 16 GB, CLI) |
 
 multi-view input (front / left / back / right slots, or one image sheet split with OCR labels) is
-described in [`docs/MULTIVIEW.md`](docs/MULTIVIEW.md), with the separate `Modelr Dev` debug build.
+described in [`docs/MULTIVIEW.md`](docs/MULTIVIEW.md),.
 
 ## architecture!!
 

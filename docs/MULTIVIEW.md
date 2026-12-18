@@ -73,18 +73,18 @@ possible and still verified by sha256. *Import…* also accepts the repo root or
 * If macOS reports **critical memory pressure** during a run, the run stops cleanly and the error
   says what to change (close apps, Low-memory mode, 8-bit) instead of Modelr being killed.
 
-## Development build (kept apart from an installed Modelr)
+## Development
 
-The Debug configuration builds **Modelr Dev** (`com.zimeng.Modelr.dev`). It stores its data in
-`~/Library/Application Support/Modelr-Dev/` (models + projects), so an installed Modelr app, its
-settings and its downloaded models are never touched. `$MODELR_DATA_DIR` overrides the folder.
+Debug and Release builds share `~/Library/Application Support/Modelr/` (models + projects). To try
+a build against a throwaway data set, point `$MODELR_DATA_DIR` at another folder; downloads then
+still reuse models already in the shared folder (hard links, sha256-checked).
 The engine is vendored under `Packages/` (`Hy3DMLX`, `HunyuanPaintMLX`). To work on it, keep a
 Hunyuan3D-Swift checkout next to this repo and run `make vendor-engine` to re-sync `Packages/`.
 
 ```sh
 make gen            # xcodegen
-make build          # Debug → .derived/Build/Products/Debug/Modelr Dev.app
-make run            # build + open Modelr Dev
+make build          # Debug → .derived/Build/Products/Debug/Modelr.app
+make run            # build + open Modelr
 make test           # unit tests (pure core + stores; no GPU)
 make cli            # hy3d CLI from ../Hunyuan3D-Swift (xcodebuild, bundles the Metal kernels)
 make vendor-engine  # re-sync Packages/ from ../Hunyuan3D-Swift
@@ -96,7 +96,7 @@ Headless app smoke test of the multi-view flow (real store, runtime, engine and 
 MODELR_UI_SMOKE=1 MODELR_SMOKE_MODEL=multiview MODELR_SMOKE_OUT=/tmp/mv-smoke \
 MODELR_SMOKE_IMPORT=<folder containing shape-mv/> \
 MODELR_SMOKE_VIEWS=front=f.png,left=l.png,back=b.png \
-".derived/Build/Products/Debug/Modelr Dev.app/Contents/MacOS/Modelr Dev"
+".derived/Build/Products/Debug/Modelr.app/Contents/MacOS/Modelr"
 # or MODELR_SMOKE_SHEET=sheet.png [MODELR_SMOKE_SHEET_ORDER=front,left,back,right]
 ```
 
