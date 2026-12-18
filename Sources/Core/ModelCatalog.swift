@@ -6,6 +6,10 @@ enum ModelID: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
     case shapeLarge = "shape-large"
     /// Hunyuan3D-2mv turbo (1.1B distilled): 1–4 tagged reference views.
     case shapeMultiview = "shape-mv"
+    /// Hunyuan3D-2mv fast (guidance-distilled, flow-match, ~30 steps).
+    case shapeMultiviewFast = "shape-mv-fast"
+    /// Hunyuan3D-2mv standard (classifier-free guidance, flow-match, ~30 steps).
+    case shapeMultiviewStandard = "shape-mv-std"
     case paintSmall = "paint-small"
     case paintLarge = "paint-large"
 
@@ -16,7 +20,7 @@ enum ModelID: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
 
     var kind: EngineKind {
         switch self {
-        case .shapeSmall, .shapeLarge, .shapeMultiview: return .shape
+        case .shapeSmall, .shapeLarge, .shapeMultiview, .shapeMultiviewFast, .shapeMultiviewStandard: return .shape
         case .paintSmall, .paintLarge: return .paint
         }
     }
@@ -87,6 +91,32 @@ enum ModelCatalog {
                             sha256: "172d7a989b99f66af760da0080d8c6f6350c72609536cf0c55b87a4afa574e45"),
             ],
             remoteSubfolder: "hunyuan3d-dit-v2-mv-turbo"),
+        CatalogModel(
+            id: .shapeMultiviewFast,
+            displayName: "Shape · Multi-view Fast",
+            detail: "Hunyuan3D 2mv fast · 1.1B guidance-distilled · 1–4 reference views",
+            repo: "tencent/Hunyuan3D-2mv",
+            revision: "3a761b539b29fe4ff64714813aa9560fd66f5de0",
+            files: [
+                CatalogFile(path: "config.yaml", bytes: 1_633,
+                            sha256: "a5f28c29683df9587be1c83b498b4a8f128f74b9da22305b31e75c1392787cd3"),
+                CatalogFile(path: "model.fp16.safetensors", bytes: 4_930_777_530,
+                            sha256: "dcd6e2716ff13f2de1e4480bcfe779f330f6494af6f1bedbd4f1e503f198e785"),
+            ],
+            remoteSubfolder: "hunyuan3d-dit-v2-mv-fast"),
+        CatalogModel(
+            id: .shapeMultiviewStandard,
+            displayName: "Shape · Multi-view Standard",
+            detail: "Hunyuan3D 2mv · 1.1B with full guidance (CFG) · slowest",
+            repo: "tencent/Hunyuan3D-2mv",
+            revision: "3a761b539b29fe4ff64714813aa9560fd66f5de0",
+            files: [
+                CatalogFile(path: "config.yaml", bytes: 1_608,
+                            sha256: "315fd5bf601d1d103130b9fda202f1bd28eda495e68ed1621bc823d5519c5e5b"),
+                CatalogFile(path: "model.fp16.safetensors", bytes: 4_928_151_562,
+                            sha256: "d36f5881bcdc56726b73e517cd444c13c60732431622da7268145355c8d38e9c"),
+            ],
+            remoteSubfolder: "hunyuan3d-dit-v2-mv"),
     ]
 
     static let generated: [CatalogModel] = [

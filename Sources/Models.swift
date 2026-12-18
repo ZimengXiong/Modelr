@@ -86,15 +86,20 @@ struct SheetRegion: Codable, Hashable, Identifiable {
 /// 30-step CFG), Large = 2.0-turbo (1.1B distilled, 8-step consistency),
 /// Multi-view = 2mv turbo (1.1B distilled, 1–4 reference views, 5-step consistency).
 enum ShapeModel: String, CaseIterable, Identifiable {
-    case small, large, multiview
+    case small, large, multiview, multiviewFast, multiviewStandard
 
     var id: String { rawValue }
+
+    /// The three official Hunyuan3D-2mv checkpoints (same 1.1B network, different sampling).
+    var isMultiView: Bool { self == .multiview || self == .multiviewFast || self == .multiviewStandard }
 
     var label: String {
         switch self {
         case .small: return "Small"
         case .large: return "Large"
-        case .multiview: return "Multi-view"
+        case .multiview: return "MV Turbo"
+        case .multiviewFast: return "MV Fast"
+        case .multiviewStandard: return "MV Standard"
         }
     }
 
@@ -102,7 +107,9 @@ enum ShapeModel: String, CaseIterable, Identifiable {
         switch self {
         case .small: return "2mini · 0.6B · fastest"
         case .large: return "2.0 turbo · 1.1B · best detail"
-        case .multiview: return "2mv turbo · 1.1B · 1–4 views"
+        case .multiview: return "2mv turbo · 1.1B · 1–4 views · 5 steps, fastest"
+        case .multiviewFast: return "2mv fast · 1.1B · 1–4 views · guidance-distilled, 30 steps"
+        case .multiviewStandard: return "2mv · 1.1B · 1–4 views · full guidance (CFG), slowest"
         }
     }
 
@@ -111,22 +118,25 @@ enum ShapeModel: String, CaseIterable, Identifiable {
         case .small: return .shapeSmall
         case .large: return .shapeLarge
         case .multiview: return .shapeMultiview
+        case .multiviewFast: return .shapeMultiviewFast
+        case .multiviewStandard: return .shapeMultiviewStandard
         }
     }
 
-    /// Distilled (turbo) checkpoints run a consistency schedule in far fewer steps.
+    /// Distilled (turbo) checkpoints run a consistency schedule in far fewer steps; the
+    /// flow-match ones (2mini, 2mv, 2mv-fast) use the official 30.
     var defaultSteps: Int {
         switch self {
-        case .small: return 30
+        case .small, .multiviewFast, .multiviewStandard: return 30
         case .large: return 8
         case .multiview: return 5
         }
     }
 
-    /// Models usable with an input mode: multi-view inputs need the 2mv checkpoint; a single
-    /// image works with every model (2mv conditions it as the front view).
+    /// Models offered for an input mode: multi-view inputs need a 2mv checkpoint; a single
+    /// image works with Small, Large or MV Turbo (2mv conditions it as the front view).
     static func compatible(with mode: InputMode) -> [ShapeModel] {
-        mode.isMultiView ? [.multiview] : allCases
+        mode.isMultiView ? [.multiview, .multiviewFast, .multiviewStandard] : [.small, .large, .multiview]
     }
 
     /// Migration-aware decoding: projects saved before the 2×2 lineup carry the
@@ -136,6 +146,8 @@ enum ShapeModel: String, CaseIterable, Identifiable {
         case "small", "mini", "miniTurbo": self = .small
         case "large", "standard", "standardTurbo": self = .large
         case "multiview": self = .multiview
+        case "multiviewFast": self = .multiviewFast
+        case "multiviewStandard": self = .multiviewStandard
         default: self = .small
         }
     }
@@ -234,6 +246,7 @@ enum QualityPreset: String, CaseIterable, Identifiable {
         case .small: return [12, 20, 30, 40, 50][index]
         case .large: return [4, 6, 8, 10, 12][index]
         case .multiview: return [4, 5, 6, 8, 10][index]
+        case .multiviewFast, .multiviewStandard: return [12, 20, 30, 40, 50][index]
         }
     }
 
@@ -383,7 +396,11 @@ struct Project: Identifiable, Codable, Hashable {
     /// Views extracted from the image sheet (view → file name), kept apart from the Multi View uploads.
     var sheetViewImagesRaw: [String: String]?
     var singleModelRaw: String?
+    /// The multi-view model last used in Multi View / Image Sheet (restored on return).
+    var multiViewModelRaw: String?
     var lowMemoryRaw: Bool?
+    /// Paint a color texture right after each shape run ("Paint color" checkbox).
+    var autoPaintRaw: Bool?
 
     init(id: UUID = UUID(), name: String, createdAt: Date = Date()) {
         self.id = id
@@ -500,7 +517,15 @@ struct Project: Identifiable, Codable, Hashable {
 
     /// Effective run parameters from the current mode (normal preset or advanced fields).
     /// Multi-view input modes always resolve to the multi-view checkpoint.
-    var effectiveShapeModel: ShapeModel { inputMode.isMultiView ? .multiview : shapeModel }
+    var autoPaint: Bool {
+        get { autoPaintRaw ?? false }
+        set { autoPaintRaw = newValue ? true : nil }
+    }
+
+    var effectiveShapeModel: ShapeModel {
+        guard inputMode.isMultiView else { return shapeModel }
+        return shapeModel.isMultiView ? shapeModel : .multiview
+    }
 
     var resolvedSettings: RunSettings {
         let model = effectiveShapeModel

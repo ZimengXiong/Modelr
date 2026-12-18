@@ -11,12 +11,18 @@ A segmented control above the input pane picks the mode per project:
 
 | mode | input | shape model |
 |---|---|---|
-| **Single View** | one photo (unchanged behavior) | Small, Large, or Multi-view (photo = front) |
-| **Multi View** | Front / Back / Left / Right slots; any 1 to 4 | Multi-view (forced) |
-| **Image Sheet** | one image holding several views | Multi-view (forced) |
+| **Single View** | one photo (unchanged behavior) | Small, Large, or MV Turbo (photo = front) |
+| **Multi View** | Front / Back / Left / Right slots; any 1 to 4 | MV Turbo, MV Fast or MV Standard |
+| **Image Sheet** | one image holding several views | MV Turbo, MV Fast or MV Standard |
 
-* Switching to Multi View or Image Sheet selects the multi-view model; switching back restores the
-  model the project used for Single View. Incompatible models are hidden in the settings popover.
+* The toolbar's shape island is **model ▾ · quality · ☐ Paint color · Generate**. The model menu
+  lists the models this mode can use; installed ones switch at once, missing ones say their size
+  and start downloading when picked.
+* Each side remembers its own model: switching to Multi View or Image Sheet restores the last
+  multi-view model (MV Turbo the first time), and Single View gets its Small/Large choice back.
+* **Paint color** (checkbox, off by default): after a successful shape run, paint it with the
+  project's paint model. Off means shape only, which is what 3D printing needs. It is disabled
+  until a paint model is installed.
 * **Multi View:** drop a file or click a slot. The slot menu offers *Replace*, *Move to* (moving
   onto a filled slot swaps the two) and *Remove*. Opaque photos are cut out with Apple Vision, as
   in Single View. Slots show the convention: *Left = the object's front points left in the image*.
@@ -35,12 +41,20 @@ A segmented control above the input pane picks the mode per project:
 
 ## Model management
 
-The multi-view checkpoint is a separate model, **Shape · Multi-view** (`shape-mv`, 4.93 GB), in
-Settings → Models. It downloads the official files from `tencent/Hunyuan3D-2mv` at a pinned
-revision (subfolder `hunyuan3d-dit-v2-mv-turbo`), checks size and sha256, and resumes after
-interruption like the other models. It is not part of the onboarding bundles, so existing
-installs are unchanged. If a multi-view project has no model, the Generate button becomes
-*Get Multi-view Model*, starts the download and opens the model manager.
+Settings → Models has three tabs, each with an installed count: **Single image** (Small, Large),
+**Multi-view** and **Paint**. The multi-view tab holds the three official Hunyuan3D-2mv
+checkpoints (same 1.1B network, 4.9 GB each, `tencent/Hunyuan3D-2mv` at a pinned revision):
+
+| model | slot | subfolder | sampling | default steps |
+|---|---|---|---|---|
+| MV Turbo | `shape-mv` | `hunyuan3d-dit-v2-mv-turbo` | consistency, guidance embedded | 5 |
+| MV Fast | `shape-mv-fast` | `hunyuan3d-dit-v2-mv-fast` | flow-match, guidance embedded | 30 |
+| MV Standard | `shape-mv-std` | `hunyuan3d-dit-v2-mv` | flow-match, classifier-free guidance (2 DiT passes per step) | 30 |
+
+Tencent publishes no smaller ("mini") multi-view checkpoint. Each download checks size and
+sha256 and resumes after interruption like the other models; none is in the onboarding bundles,
+so existing installs are unchanged. If the selected multi-view model is missing, the Generate
+button becomes *Get MV … Model*, starts the download and opens the model manager.
 
 Before downloading, Modelr reuses a local copy when one has the exact size: the other Modelr data
 folder, the Hugging Face hub cache (`~/.cache/huggingface/hub`), or folders listed in

@@ -48,13 +48,49 @@ final class MultiViewTests: XCTestCase {
         XCTAssertEqual(store.project(p.id)!.resolvedSettings.model, .multiview)
     }
 
+    func testEachModeRemembersItsOwnModel() {
+        let p = store.newProject()
+        store.setShapeModel(.large, for: p.id)
+        store.setInputMode(.multiView, for: p.id)
+        XCTAssertEqual(store.project(p.id)!.shapeModel, .multiview, "first entry defaults to MV Turbo")
+        store.setShapeModel(.multiviewStandard, for: p.id)
+        store.setInputMode(.sheet, for: p.id)                          // multi → multi keeps the choice
+        XCTAssertEqual(store.project(p.id)!.effectiveShapeModel, .multiviewStandard)
+        store.setInputMode(.single, for: p.id)
+        XCTAssertEqual(store.project(p.id)!.shapeModel, .large)
+        store.setInputMode(.multiView, for: p.id)
+        XCTAssertEqual(store.project(p.id)!.shapeModel, .multiviewStandard, "multi-view choice restored")
+        store.setShapeModel(.small, for: p.id)                         // single-view model refused here
+        XCTAssertEqual(store.project(p.id)!.shapeModel, .multiviewStandard)
+    }
+
+    func testAutoPaintFlagPersists() {
+        let p = store.newProject()
+        XCTAssertFalse(store.project(p.id)!.autoPaint)
+        store.setAutoPaint(true, for: p.id)
+        XCTAssertTrue(ProjectStore(rootDir: root).project(p.id)!.autoPaint)
+    }
+
+    func testMultiviewCatalogVariants() {
+        for (id, sub) in [(ModelID.shapeMultiviewFast, "hunyuan3d-dit-v2-mv-fast"), (.shapeMultiviewStandard, "hunyuan3d-dit-v2-mv")] {
+            let m = ModelCatalog.model(id)
+            XCTAssertEqual(m.repo, "tencent/Hunyuan3D-2mv")
+            XCTAssertEqual(m.remoteURL(for: m.files[1]).path, "/tencent/Hunyuan3D-2mv/resolve/\(m.revision!)/\(sub)/model.fp16.safetensors")
+            XCTAssertEqual(id.kind, .shape)
+        }
+        XCTAssertEqual(Set(ModelCatalog.all.map(\.id)), Set(ModelID.allCases))
+    }
+
     func testMultiviewPresetStepsAndDefaults() {
         XCTAssertEqual(ShapeModel.multiview.defaultSteps, 5)
         XCTAssertEqual(QualityPreset.fast.steps(for: .multiview), 5)
         XCTAssertEqual(ShapeModel.multiview.modelID, .shapeMultiview)
         XCTAssertEqual(ShapeModel(legacyRaw: "multiview"), .multiview)
-        XCTAssertEqual(ShapeModel.compatible(with: .multiView), [.multiview])
-        XCTAssertEqual(ShapeModel.compatible(with: .single).count, 3)
+        XCTAssertEqual(ShapeModel.compatible(with: .multiView), [.multiview, .multiviewFast, .multiviewStandard])
+        XCTAssertEqual(ShapeModel.compatible(with: .single), [.small, .large, .multiview])
+        XCTAssertEqual(ShapeModel.multiviewFast.defaultSteps, 30)
+        XCTAssertEqual(ShapeModel.multiviewStandard.modelID, .shapeMultiviewStandard)
+        XCTAssertEqual(ShapeModel(legacyRaw: "multiviewStandard"), .multiviewStandard)
     }
 
     func testViewsReplaceRemoveAndSwap() {

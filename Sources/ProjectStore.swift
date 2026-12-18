@@ -194,7 +194,7 @@ final class ProjectStore {
             projects[i].viewImages = map
             if !projects[i].inputMode.isMultiView { projects[i].singleModelRaw = projects[i].shapeModel.rawValue }
             projects[i].inputMode = .multiView
-            projects[i].shapeModel = .multiview
+            projects[i].shapeModel = gen.shapeModel.isMultiView ? gen.shapeModel : .multiview
             inputVersions[id, default: 0] += 1
             save()
             return
@@ -267,20 +267,29 @@ final class ProjectStore {
 
     // MARK: - input modes (single / multi view / image sheet)
 
-    /// Switch input mode and keep the shape model compatible: multi-view modes select the
-    /// multi-view checkpoint (remembering the single-view choice), and returning to Single View
-    /// restores it.
+    /// Switch input mode and keep the shape model compatible. Each side remembers its own
+    /// choice: entering a multi-view mode restores the last multi-view model (MV Turbo by
+    /// default) and stores the single-view one; returning to Single View swaps them back.
     func setInputMode(_ mode: InputMode, for id: Project.ID) {
         guard let i = projects.firstIndex(where: { $0.id == id }), projects[i].inputMode != mode else { return }
         let was = projects[i].inputMode
         projects[i].inputMode = mode
-        if mode.isMultiView {
-            if !was.isMultiView { projects[i].singleModelRaw = projects[i].shapeModel.rawValue }
-            projects[i].shapeModel = .multiview
-        } else if projects[i].shapeModel == .multiview, let prev = projects[i].singleModelRaw {
-            projects[i].shapeModel = ShapeModel(legacyRaw: prev)
+        if mode.isMultiView && !was.isMultiView {
+            projects[i].singleModelRaw = projects[i].shapeModel.rawValue
+            let remembered = projects[i].multiViewModelRaw.map { ShapeModel(legacyRaw: $0) }
+            projects[i].shapeModel = remembered.flatMap { $0.isMultiView ? $0 : nil } ?? .multiview
+        } else if !mode.isMultiView && was.isMultiView {
+            if projects[i].shapeModel.isMultiView { projects[i].multiViewModelRaw = projects[i].shapeModel.rawValue }
+            let restored = projects[i].singleModelRaw.map { ShapeModel(legacyRaw: $0) } ?? projects[i].shapeModel
+            projects[i].shapeModel = ShapeModel.compatible(with: .single).contains(restored) ? restored : .small
         }
         if projects[i].advancedMode { projects[i].stepsRaw = projects[i].effectiveShapeModel.defaultSteps }
+        save()
+    }
+
+    func setAutoPaint(_ on: Bool, for id: Project.ID) {
+        guard let i = projects.firstIndex(where: { $0.id == id }) else { return }
+        projects[i].autoPaint = on
         save()
     }
 

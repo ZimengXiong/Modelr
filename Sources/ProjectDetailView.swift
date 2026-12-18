@@ -271,14 +271,16 @@ struct ProjectDetailView: View {
         // Island 2 — SHAPE: section icon + setting · | · action
         ToolbarItem(placement: .primaryAction) {
             HStack(spacing: 12) {
-                configButton(settingsLabel, icon: "cube", disabled: shapeJob.isRunning) {
+                shapeModelMenu
+                configButton(settingsLabel, icon: "slider.horizontal.3", disabled: shapeJob.isRunning) {
                     showSettings = true
                 }
-                .help("Shape model & quality")
+                .help("Quality, steps, memory")
                 .popover(isPresented: $showSettings, arrowEdge: .bottom) {
                     ModelSettingsPopover(projectID: project.id).environment(store)
                 }
                 Divider().frame(height: 18)
+                paintColorCheckbox
                 shapeActionButton
             }
             .padding(.horizontal, 10)
@@ -315,7 +317,7 @@ struct ProjectDetailView: View {
 
     /// Multi-view modes need the multi-view checkpoint; Single View works with any shape model.
     private var anyShapeModelInstalled: Bool {
-        if project.inputMode.isMultiView { return runtime.state.installState(.shapeMultiview).isInstalled }
+        if project.inputMode.isMultiView { return runtime.state.installState(project.effectiveShapeModel.modelID).isInstalled }
         return ShapeModel.allCases.contains { runtime.state.installState($0.modelID).isInstalled }
     }
 
@@ -323,9 +325,10 @@ struct ProjectDetailView: View {
     /// in Settings → Models), else open the model manager.
     private func getShapeModel() {
         if project.inputMode.isMultiView {
-            switch runtime.state.installState(.shapeMultiview) {
-            case .notInstalled, .failed: runtime.install(.shapeMultiview)
-            case .paused: runtime.resumeInstall(.shapeMultiview)
+            let id = project.effectiveShapeModel.modelID
+            switch runtime.state.installState(id) {
+            case .notInstalled, .failed: runtime.install(id)
+            case .paused: runtime.resumeInstall(id)
             default: break
             }
         }
@@ -334,10 +337,10 @@ struct ProjectDetailView: View {
 
     private var getModelTitle: String {
         guard project.inputMode.isMultiView else { return "Get Models" }
-        switch runtime.state.installState(.shapeMultiview) {
+        switch runtime.state.installState(project.effectiveShapeModel.modelID) {
         case .downloading(let p): return "Downloading \(Int(p.fraction * 100))%"
         case .queued, .verifying: return "Preparing Model…"
-        default: return "Get Multi-view Model"
+        default: return "Get \(project.effectiveShapeModel.label) Model"
         }
     }
     private var anyPaintModelInstalled: Bool {
@@ -572,7 +575,76 @@ struct ProjectDetailView: View {
     /// so it updates immediately when you change quality. Full quant is omitted.
     private var settingsLabel: String {
         let s = project.resolvedSettings
-        return s.quant == .full ? s.model.label : "\(s.model.label) · \(s.quant.label)"
+        let quality = project.advancedMode ? "Custom" : project.quality.label
+        return s.quant == .full ? quality : "\(quality) · \(s.quant.label)"
+    }
+
+    /// Shape model dropdown: every model this input mode can use. Installed ones switch
+    /// directly; missing ones start their download (progress in Settings → Models).
+    private var shapeModelMenu: some View {
+        let current = project.effectiveShapeModel
+        return Menu {
+            Section(project.inputMode.isMultiView ? "Multi-view models" : "Shape models") {
+                ForEach(ShapeModel.compatible(with: project.inputMode)) { m in
+                    let state = runtime.state.installState(m.modelID)
+                    if state.isInstalled {
+                        Button {
+                            store.setShapeModel(m, for: project.id)
+                        } label: {
+                            if m == current { Label(m.label, systemImage: "checkmark") } else { Text(m.label) }
+                            Text(m.detail)
+                        }
+                    } else {
+                        Button {
+                            switch state {
+                            case .paused: runtime.resumeInstall(m.modelID)
+                            case .notInstalled, .failed: runtime.install(m.modelID)
+                            default: break
+                            }
+                            runtime.showModelManager()
+                        } label: {
+                            Label("\(m.label): \(downloadHint(state, m))", systemImage: "arrow.down.circle")
+                            Text(m.detail)
+                        }
+                    }
+                }
+            }
+            Divider()
+            Button("Manage Models…") { runtime.showModelManager() }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: project.inputMode.isMultiView ? "square.grid.2x2" : "cube")
+                Text(current.label)
+            }
+            .font(.callout)
+            .fixedSize()
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(shapeJob.isRunning)
+        .help("Shape model")
+    }
+
+    private func downloadHint(_ state: ModelInstallState, _ m: ShapeModel) -> String {
+        switch state {
+        case .downloading(let p): return "downloading \(Int(p.fraction * 100))%"
+        case .queued, .verifying: return "preparing…"
+        case .paused: return "resume download"
+        default: return "download \(OnboardingView.gb(ModelCatalog.model(m.modelID).totalBytes))"
+        }
+    }
+
+    /// "Paint color": after a successful shape run, paint it with the selected paint model.
+    private var paintColorCheckbox: some View {
+        Toggle(isOn: Binding(get: { project.autoPaint },
+                             set: { store.setAutoPaint($0, for: project.id) })) {
+            Text("Paint color").font(.callout)
+        }
+        .toggleStyle(.checkbox)
+        .disabled(shapeJob.isRunning || paintJob.isRunning || !anyPaintModelInstalled)
+        .help(anyPaintModelInstalled
+              ? "Also paint a color texture after the shape (\(project.paintModel.label) paint model). Off = shape only, for 3D printing."
+              : "Install a paint model (Settings → Models) to paint color automatically")
     }
 
     /// What to show in the viewer: the latest streamed preview mesh while running,

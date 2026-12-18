@@ -223,32 +223,40 @@ enum SmokeRunner {
     // MARK: - multi-view mode (shape only)
 
     private static func runMultiViewMode(runtime: AppRuntime) async throws {
-        let model = ModelID.shapeMultiview
+        // MODELR_SMOKE_MV_MODEL=turbo (default) | fast | standard
+        let mvChoice: ShapeModel = ["fast": .multiviewFast, "standard": .multiviewStandard][env["MODELR_SMOKE_MV_MODEL"] ?? ""] ?? .multiview
+        let model = mvChoice.modelID
         if runtime.state.phase == .onboarding {
             await settle()
             capture("01-onboarding")
         }
-        if !runtime.state.installState(model).isInstalled, let importRoot = env["MODELR_SMOKE_IMPORT"] {
-            let folder = URL(fileURLWithPath: importRoot, isDirectory: true).appendingPathComponent(model.slug)
-            log("importing \(model.rawValue) from \(folder.path)")
-            runtime.importWeights(model, from: folder)
-            try await waitUntil("import \(model.rawValue)", 1800) {
-                switch runtime.state.installState(model) {
-                case .installed, .failed: return true
-                default: return false
+        // Import every multi-view model found under the import root (so the toolbar menu
+        // shows them installed); the chosen one must end up installed.
+        if let importRoot = env["MODELR_SMOKE_IMPORT"] {
+            for id in [ModelID.shapeMultiview, .shapeMultiviewFast, .shapeMultiviewStandard]
+            where !runtime.state.installState(id).isInstalled {
+                let folder = URL(fileURLWithPath: importRoot, isDirectory: true).appendingPathComponent(id.slug)
+                guard FileManager.default.fileExists(atPath: folder.appendingPathComponent("config.yaml").path) else { continue }
+                log("importing \(id.rawValue) from \(folder.path)")
+                runtime.importWeights(id, from: folder)
+                try await waitUntil("import \(id.rawValue)", 1800) {
+                    switch runtime.state.installState(id) {
+                    case .installed, .failed: return true
+                    default: return false
+                    }
                 }
+                if case .failed(let message) = runtime.state.installState(id) {
+                    throw fail("import \(id.rawValue) failed: \(message)")
+                }
+                log("imported \(id.rawValue)")
             }
-            if case .failed(let message) = runtime.state.installState(model) {
-                throw fail("import failed: \(message)")
-            }
-            log("imported \(model.rawValue)")
         }
         if runtime.state.phase == .onboarding {
             runtime.dispatch(.onboardingSkipped)
             try await waitUntil("onboarding complete", 10) { runtime.state.phase == .ready }
         }
         guard runtime.state.installState(model).isInstalled else {
-            throw fail("shape-mv is not installed; set MODELR_SMOKE_IMPORT or preinstall")
+            throw fail("\(model.rawValue) is not installed; set MODELR_SMOKE_IMPORT or preinstall")
         }
 
         let store = runtime.store
@@ -280,6 +288,7 @@ enum SmokeRunner {
                 if let e = store.importErrors[project.id] { throw fail("view import failed: \(e)") }
             }
         }
+        store.setShapeModel(mvChoice, for: project.id)
         guard let p = store.project(project.id), store.hasShapeInput(p) else { throw fail("no views were set") }
         log("project: mode=\(p.inputMode.rawValue) views=\(store.shapeViewURLs(for: p).map(\.side.rawValue)) model=\(p.effectiveShapeModel.rawValue)")
         await settle()

@@ -225,6 +225,11 @@ final class AppRuntime {
             shapePreviews[project] = nil
             store.clearStreamFiles(for: project)
             dispatch(.shapeCommitFinished(project: project, token: token, error: error))
+            // "Paint color" checked: chain the paint run onto a successful shape.
+            if error == nil, let p = store.project(project), p.autoPaint,
+               state.installState(p.resolvedPaintSettings.model.modelID).isInstalled {
+                requestPaint(project)
+            }
 
         case .discardShapeStaging(let project, let token):
             if let (stagedToken, staged) = stagedShapes[project], stagedToken == token {

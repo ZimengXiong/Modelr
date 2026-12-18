@@ -61,7 +61,8 @@ final class ShapeEngine {
         if let setting { return setting }
         let bytes = (try? FileManager.default.attributesOfItem(atPath: weightsURL.path)[.size] as? UInt64) ?? 5_000_000_000
         let need = MemoryBudget.estimateShapeRunBytes(checkpointBytes: bytes, quantize: quantize,
-                                                      views: views, lowMemory: false)
+                                                      views: views, lowMemory: false,
+                                                      cfg: ShapeGenerator.checkpointUsesCFG(weightsURL))
         return need > MemoryBudget.availableBytes()
     }
 
