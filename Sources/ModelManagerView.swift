@@ -143,10 +143,10 @@ private struct ModelRow: View {
             .frame(width: 108)
 
         case .queued:
-            // Waiting for the single download slot: leave the queue (nothing on disk yet).
+            // Waiting for the single download slot: leave the queue (and drop any resumed partials).
             HStack(spacing: 8) {
                 Text("Waiting…").font(.caption).foregroundStyle(.secondary)
-                Button { runtime.removeInstall(model) } label: {
+                Button { runtime.cancelInstall(model) } label: {
                     Text("Cancel")
                 }
                 .help("Remove from the download queue")
@@ -160,7 +160,7 @@ private struct ModelRow: View {
 
         case .paused:
             HStack(spacing: 8) {
-                Button("Cancel", role: .destructive) { runtime.removeInstall(model) }
+                Button("Cancel", role: .destructive) { runtime.cancelInstall(model) }
                 Button { runtime.resumeInstall(model) } label: {
                     Text("Resume")
                 }

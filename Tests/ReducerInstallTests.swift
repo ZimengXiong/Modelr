@@ -35,15 +35,56 @@ final class ReducerInstallTests: XCTestCase {
         XCTAssertEqual(s.installQueue, [.paintSmall])
     }
 
-    func testCancellingAQueuedInstallLeavesTheQueueWithoutTouchingFiles() {
+    // MARK: cancel (download bar X, Models Cancel)
+
+    func testCancellingAQueuedInstallLeavesTheQueueAndDropsPartials() {
         var s = readyState()
         reduce(&s, .installRequested(.shapeSmall))
         reduce(&s, .installRequested(.paintSmall))
-        let effects = reduce(&s, .installRemoveRequested(.paintSmall))
+        let effects = reduce(&s, .installCancelRequested(.paintSmall))
         XCTAssertEqual(effects, [.removeModelFiles(.paintSmall), .persistInstallIntents([.shapeSmall])])
         XCTAssertEqual(s.installState(.paintSmall), .notInstalled)
         XCTAssertEqual(s.installQueue, [])
         XCTAssertEqual(s.activeInstall, .shapeSmall)
+    }
+
+    func testCancellingTheActiveDownloadStopsItAndStartsTheNext() {
+        var s = readyState()
+        reduce(&s, .installRequested(.shapeSmall))
+        reduce(&s, .installRequested(.paintSmall))
+        let attempt = s.installAttempt
+        let effects = reduce(&s, .installCancelRequested(.shapeSmall))
+        XCTAssertEqual(effects.first, .cancelDownload(.shapeSmall))
+        XCTAssertFalse(effects.contains(.removeModelFiles(.shapeSmall)),
+                       "files go only after the transfer has ended")
+        XCTAssertTrue(effects.contains(.startDownload(.paintSmall, attempt: s.installAttempt)))
+        XCTAssertEqual(s.installState(.shapeSmall), .notInstalled)
+        XCTAssertEqual(s.activeInstall, .paintSmall)
+        // A late progress event from the cancelled transfer is ignored.
+        reduce(&s, .downloadProgressed(.shapeSmall, attempt: attempt, progress: DownloadProgress()))
+        XCTAssertEqual(s.installState(.shapeSmall), .notInstalled)
+    }
+
+    func testCancellingAPausedDownloadDropsItsPartials() {
+        var s = readyState()
+        reduce(&s, .installRequested(.shapeSmall))
+        reduce(&s, .installPauseRequested(.shapeSmall))
+        let effects = reduce(&s, .installCancelRequested(.shapeSmall))
+        XCTAssertTrue(effects.contains(.removeModelFiles(.shapeSmall)))
+        XCTAssertEqual(s.installState(.shapeSmall), .notInstalled)
+    }
+
+    func testCancelNeverTouchesFinishedOrFailedModels() {
+        var s = readyState()
+        s.models[.shapeSmall] = .installed
+        s.models[.paintSmall] = .failed("x")
+        s.models[.shapeLarge] = .verifying
+        for m in [ModelID.shapeSmall, .paintSmall, .shapeLarge] {
+            XCTAssertEqual(reduce(&s, .installCancelRequested(m)), [], "\(m)")
+        }
+        XCTAssertEqual(s.installState(.shapeSmall), .installed)
+        XCTAssertEqual(s.installState(.paintSmall), .failed("x"))
+        XCTAssertEqual(s.installState(.shapeLarge), .verifying)
     }
 
     func testDuplicateInstallRequestIsIdempotent() {

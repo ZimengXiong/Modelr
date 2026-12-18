@@ -91,9 +91,23 @@ enum AppReducer {
             case .installed, .paused:
                 state.models[model] = .notInstalled
                 effects.append(.removeModelFiles(model))
+            default:
+                break
+            }
+
+        case .installCancelRequested(let model):
+            switch state.installState(model) {
+            case .downloading:
+                state.models[model] = .notInstalled
+                effects.append(.cancelDownload(model))
+                if state.activeInstall == model { state.activeInstall = nil }
+                effects += startNextInstallIfFree(&state)
             case .queued:
-                // Leave the queue. A resumed download waits here too, so drop its partials.
+                // A resumed download waits here too, so drop its partials.
                 state.installQueue.removeAll { $0 == model }
+                state.models[model] = .notInstalled
+                effects.append(.removeModelFiles(model))
+            case .paused:
                 state.models[model] = .notInstalled
                 effects.append(.removeModelFiles(model))
             default:

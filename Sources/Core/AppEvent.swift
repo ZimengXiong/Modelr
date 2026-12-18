@@ -25,6 +25,9 @@ enum AppEvent: Equatable {
     case installPauseRequested(ModelID)
     case installResumeRequested(ModelID)
     case installRemoveRequested(ModelID)
+    /// Cancel an unfinished install (queued, downloading or paused) and drop its files.
+    /// Never touches an installed, verifying or failed model.
+    case installCancelRequested(ModelID)
     case installRetryRequested(ModelID)
     /// User picked a local folder to import (offline install).
     case importWeightsRequested(ModelID, folder: URL)

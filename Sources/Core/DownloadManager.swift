@@ -123,6 +123,23 @@ final class DownloadManager: @unchecked Sendable {
         task?.cancel()
     }
 
+    /// `.cancelDownload` — stop the transfer, wait until its task has ended (so nothing
+    /// writes a partial afterwards), then delete the install folder. Skips the delete if
+    /// the same model was started again in the meantime.
+    func cancelAndRemove(_ model: ModelID) {
+        lock.lock()
+        let task = currentModel == model ? currentTask : nil
+        if task != nil { pausing = true }
+        lock.unlock()
+        task?.cancel()
+        Task.detached(priority: .utility) { [weak self] in
+            await task?.value
+            guard let self else { return }
+            let restarted = self.lock.withLock { self.currentModel == model }
+            if !restarted { self.removeFiles(for: model) }
+        }
+    }
+
     /// `.removeModelFiles` — delete the whole install folder (incl. partials).
     func removeFiles(for model: ModelID) {
         try? FileManager.default.removeItem(at: installDir(for: model))
