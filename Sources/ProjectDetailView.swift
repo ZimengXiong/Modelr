@@ -340,9 +340,16 @@ struct ProjectDetailView: View {
         switch runtime.state.installState(project.effectiveShapeModel.modelID) {
         case .downloading(let p): return "Downloading \(Int(p.fraction * 100))%"
         case .queued, .verifying: return "Preparing Model…"
-        default: return "Get \(project.effectiveShapeModel.label) Model"
+        default: return "Get Model"
         }
     }
+
+    private var getModelHelp: String {
+        guard project.inputMode.isMultiView else { return "Install a shape model to generate" }
+        let model = project.effectiveShapeModel
+        return "Get \(model.label) model (\(model.detail))"
+    }
+
     private var anyPaintModelInstalled: Bool {
         runtime.state.installState(.paintSmall).isInstalled
             || runtime.state.installState(.paintLarge).isInstalled
@@ -373,12 +380,13 @@ struct ProjectDetailView: View {
         Button(action: action) {
             Label(title, systemImage: icon)
                 .labelStyle(.titleAndIcon)
-                .font(.callout.weight(.semibold))
+                .font(.callout.weight(.semibold).monospacedDigit())
                 .foregroundStyle(.white)
                 .lineLimit(1)
                 .fixedSize()
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
+                .frame(minWidth: 96)
                 .background(fill, in: Capsule())
                 .contentShape(Capsule())
         }
@@ -407,8 +415,7 @@ struct ProjectDetailView: View {
                 // No shape weights at all: an explicit CTA that routes to the model
                 // manager (§4.9 weightsMissing — never a bare error).
                 actionPill(getModelTitle, "arrow.down.circle", fill: .gray) { getShapeModel() }
-                    .help(project.inputMode.isMultiView ? "Multi View and Image Sheet need the Hunyuan3D-2mv model (4.9 GB)"
-                                                        : "Install a shape model to generate")
+                    .help(getModelHelp)
             } else if project.generations.isEmpty {
                 actionPill("Generate", "play.fill", fill: shapeBlue) { runtime.requestGenerate(project.id) }
             } else {
@@ -492,6 +499,7 @@ struct ProjectDetailView: View {
                 actionPill("Generate", "play.fill", fill: shapeBlue) { runtime.requestGenerate(project.id) }
             } else {
                 actionPill(getModelTitle, "arrow.down.circle", fill: .gray) { getShapeModel() }
+                    .help(getModelHelp)
                 Text(project.inputMode.isMultiView ? "Multi-view input needs the Hunyuan3D-2mv model"
                                                    : "Install a shape model to generate")
                     .font(.caption2)

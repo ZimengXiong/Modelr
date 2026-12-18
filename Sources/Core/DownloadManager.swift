@@ -41,6 +41,11 @@ final class DownloadManager: @unchecked Sendable {
     /// Files (model/relPath) whose streamed hash matched this session — verify
     /// can skip re-reading them.
     private var sessionVerified = Set<String>()
+    /// Local source copies whose sha256 failed verification - skipped on retry so
+    /// the download falls through to the network instead of looping.
+    private var failedLocalSources = Set<String>()
+    /// Which local source was linked/copied into a final file, keyed model/relPath.
+    private var linkedLocalSources: [String: URL] = [:]
 
     init(configuration: Configuration, emit: @escaping @Sendable (AppEvent) -> Void) {
         self.config = configuration
@@ -122,8 +127,32 @@ final class DownloadManager: @unchecked Sendable {
     func removeFiles(for model: ModelID) {
         try? FileManager.default.removeItem(at: installDir(for: model))
         lock.lock()
-        sessionVerified = sessionVerified.filter { !$0.hasPrefix("\(model.rawValue)/") }
+        let prefix = "\(model.rawValue)/"
+        sessionVerified = sessionVerified.filter { !$0.hasPrefix(prefix) }
+        failedLocalSources = failedLocalSources.filter { !$0.hasPrefix(prefix) }
+        linkedLocalSources = linkedLocalSources.filter { !$0.key.hasPrefix(prefix) }
         lock.unlock()
+    }
+
+    private static func localKey(_ model: ModelID, _ file: CatalogFile) -> String {
+        "\(model.rawValue)/\(file.path)"
+    }
+
+    private static func localSourceKey(_ model: ModelID, _ file: CatalogFile, _ src: URL) -> String {
+        "\(model.rawValue)/\(file.path)->\(src.path)"
+    }
+
+    /// First usable local source for a file: exact size and not a source whose
+    /// checksum already failed in this session.
+    private func availableLocalSource(for model: ModelID, file: CatalogFile) -> URL? {
+        for src in config.localSources(model, file) where Self.fileSize(src) == file.bytes {
+            let failed: Bool = {
+                lock.lock(); defer { lock.unlock() }
+                return failedLocalSources.contains(Self.localSourceKey(model, file, src))
+            }()
+            if !failed { return src }
+        }
+        return nil
     }
 
     // MARK: - download loop
@@ -147,17 +176,26 @@ final class DownloadManager: @unchecked Sendable {
                 }
                 try FileManager.default.createDirectory(
                     at: final.deletingLastPathComponent(), withIntermediateDirectories: true)
-                if let src = config.localSources(model, file).first(where: { Self.fileSize($0) == file.bytes }) {
+                if let src = availableLocalSource(for: model, file: file) {
                     try? FileManager.default.removeItem(at: final)
+                    var linked = true
                     do { try FileManager.default.linkItem(at: src, to: final) }       // zero-copy
-                    catch { try FileManager.default.copyItem(at: src, to: final) }
-                    completedBytes += file.bytes
-                    var p = DownloadProgress()
-                    p.fileIndex = index + 1; p.fileCount = cat.files.count
-                    p.currentFileName = file.path; p.fileBytes = file.bytes; p.fileTotal = file.bytes
-                    p.totalBytes = completedBytes; p.totalExpected = cat.totalBytes
-                    emit(.downloadProgressed(model, attempt: attempt, progress: p))
-                    continue                                   // hashed by the verify step
+                    catch {
+                        do { try FileManager.default.copyItem(at: src, to: final) }
+                        catch { linked = false }
+                    }
+                    if linked {
+                        lock.lock()
+                        linkedLocalSources[Self.localKey(model, file)] = src
+                        lock.unlock()
+                        completedBytes += file.bytes
+                        var p = DownloadProgress()
+                        p.fileIndex = index + 1; p.fileCount = cat.files.count
+                        p.currentFileName = file.path; p.fileBytes = file.bytes; p.fileTotal = file.bytes
+                        p.totalBytes = completedBytes; p.totalExpected = cat.totalBytes
+                        emit(.downloadProgressed(model, attempt: attempt, progress: p))
+                        continue                               // hashed by the verify step
+                    }
                 }
                 try await downloadFile(model: model, catalog: cat, file: file,
                                        fileIndex: index, completedBytes: &completedBytes,
@@ -288,19 +326,27 @@ final class DownloadManager: @unchecked Sendable {
             for file in cat.files {
                 let final = finalURL(model, file)
                 guard Self.fileSize(final) == file.bytes else {
-                    error = "\(file.path) is missing or truncated."
-                    break
+                    if error == nil { error = "\(file.path) is missing or truncated." }
+                    continue
                 }
                 let key = "\(model.rawValue)/\(file.path)"
                 let alreadyVerified: Bool = { lock.lock(); defer { lock.unlock() }
                                               return sessionVerified.contains(key) }()
                 if alreadyVerified { continue }
                 if let digest = try? Self.sha256(of: final), digest == file.sha256 {
-                    lock.lock(); sessionVerified.insert(key); lock.unlock()
+                    lock.lock()
+                    sessionVerified.insert(key)
+                    linkedLocalSources.removeValue(forKey: key)
+                    lock.unlock()
                 } else {
                     try? FileManager.default.removeItem(at: final)
-                    error = "\(file.path) failed checksum verification."
-                    break
+                    lock.lock()
+                    if let src = linkedLocalSources.removeValue(forKey: key) {
+                        failedLocalSources.insert(Self.localSourceKey(model, file, src))
+                    }
+                    lock.unlock()
+                    if error == nil { error = "\(file.path) failed checksum verification." }
+                    // keep verifying: every bad linked local source must be marked failed
                 }
             }
             lock.lock()
@@ -333,13 +379,13 @@ final class DownloadManager: @unchecked Sendable {
             defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
 
             // Accept the slot folder itself or an HF repo checkout containing the subfolder.
-            var folder = folder
+            var folder = folder.resolvingSymlinksInPath()
             if let sub = cat.remoteSubfolder,
                fm.fileExists(atPath: folder.appendingPathComponent(sub).path) {
-                folder = folder.appendingPathComponent(sub)
+                folder = folder.appendingPathComponent(sub).resolvingSymlinksInPath()
             }
             for file in cat.files {                        // size validation first
-                let src = folder.appendingPathComponent(file.path)
+                let src = folder.appendingPathComponent(file.path).resolvingSymlinksInPath()
                 guard Self.fileSize(src) == file.bytes else {
                     emit(.importWeightsFinished(
                         model, error: "\(file.path) is missing or has the wrong size."))
@@ -348,7 +394,7 @@ final class DownloadManager: @unchecked Sendable {
             }
             do {
                 for file in cat.files {
-                    let src = folder.appendingPathComponent(file.path)
+                    let src = folder.appendingPathComponent(file.path).resolvingSymlinksInPath()
                     let dst = finalURL(model, file)
                     try fm.createDirectory(at: dst.deletingLastPathComponent(),
                                            withIntermediateDirectories: true)

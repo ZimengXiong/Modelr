@@ -55,15 +55,24 @@ final class ShapeEngine {
     /// Mirrors the old `GenerationService.run` contract: callbacks may arrive on a
     /// background queue; the caller hops to the main actor.
     @discardableResult
-    /// Low-memory decision: explicit setting, else automatic when the estimated need of this
-    /// run exceeds what macOS can hand out right now.
-    static func resolveLowMemory(_ setting: Bool?, weightsURL: URL, quantize: Int, views: Int) -> Bool {
+    /// Low-memory decision: explicit setting wins; when the same weights + quantization
+    /// are already resident, keep the loaded mode (the resident model would otherwise
+    /// make available memory look low and force a reload); else automatic when the
+    /// estimated need of this run exceeds what macOS can hand out right now.
+    static func resolveLowMemory(_ setting: Bool?, weightsURL: URL, quantize: Int, views: Int,
+                                 resolution: Int = 256, residentLowMemory: Bool? = nil) -> Bool {
         if let setting { return setting }
+        if let residentLowMemory { return residentLowMemory }
         let bytes = (try? FileManager.default.attributesOfItem(atPath: weightsURL.path)[.size] as? UInt64) ?? 5_000_000_000
         let need = MemoryBudget.estimateShapeRunBytes(checkpointBytes: bytes, quantize: quantize,
                                                       views: views, lowMemory: false,
-                                                      cfg: ShapeGenerator.checkpointUsesCFG(weightsURL))
+                                                      cfg: ShapeGenerator.checkpointUsesCFG(weightsURL),
+                                                      resolution: resolution)
         return need > MemoryBudget.availableBytes()
+    }
+
+    private static func cancellationOutcome(_ run: Run) -> GenerationOutcome {
+        .failure(run.stoppedForMemory ? memoryPressureMessage : "Cancelled")
     }
 
     struct Request {
@@ -100,8 +109,17 @@ final class ShapeEngine {
             guard let cg = Self.loadCGImage(req.imageURL) else {
                 onFinish(.failure("Couldn't read the input image.")); return
             }
+            let cachedPrefix = "\(req.weightsURL.path)#\(req.quantize)#"
+            let residentLowMemory: Bool? = {
+                guard self.cachedGen != nil, let key = self.cachedKey else { return nil }
+                if key == cachedPrefix + "true" { return true }
+                if key == cachedPrefix + "false" { return false }
+                return nil
+            }()
             let lowMemory = Self.resolveLowMemory(req.lowMemory, weightsURL: req.weightsURL,
-                                                  quantize: req.quantize, views: max(views.count, 1))
+                                                  quantize: req.quantize, views: max(views.count, 1),
+                                                  resolution: req.resolution,
+                                                  residentLowMemory: residentLowMemory)
             // Stop cleanly under critical memory pressure instead of being jetsam-killed.
             let watcher = MemoryPressureWatcher(onCritical: { run.cancelForMemoryPressure() })
             defer { _ = watcher }
@@ -128,7 +146,7 @@ final class ShapeEngine {
             if !views.isEmpty && !gen.isMultiView {
                 onFinish(.failure("The selected model can't use multiple views. Choose the Multi-view model.")); return
             }
-            if run.cancelled { onFinish(.failure(run.stoppedForMemory ? Self.memoryPressureMessage : "Cancelled")); return }
+            if run.cancelled { onFinish(Self.cancellationOutcome(run)); return }
 
             let dir = req.output.deletingLastPathComponent()
             var previewIdx = 0
@@ -156,7 +174,7 @@ final class ShapeEngine {
 
             if run.cancelled {
                 MLX.GPU.clearCache()
-                onFinish(.failure(run.stoppedForMemory ? Self.memoryPressureMessage : "Cancelled")); return
+                onFinish(Self.cancellationOutcome(run)); return
             }
             let st = gen.lastRunStats
             onReport(ShapeRunReport(totalSeconds: st.totalSeconds, peakMLXBytes: st.peakMLXBytes,
@@ -168,10 +186,8 @@ final class ShapeEngine {
             }
             do {
                 try ShapeMeshWriter.writeMesh(mesh, to: output)
-                if run.cancelled {                                 // close the post-write cancel window
-                    try? FileManager.default.removeItem(at: output)
-                    onFinish(.failure("Cancelled")); return
-                }
+                // A late cancel or memory-pressure signal after the mesh is on disk must
+                // not throw away a finished result.
                 onFinish(.success)
             } catch {
                 onFinish(.failure("Couldn't write the mesh: \(error.localizedDescription)"))

@@ -185,6 +185,28 @@ final class ReducerShapeTests: XCTestCase {
         }
     }
 
+    func testSuccessWhileCancellingStillCommits() {
+        var w = ShapeWalker()
+        w.to(.decoding)
+        w.send(.shapeCancelRequested(project: w.project))
+        XCTAssertEqual(w.jobState, .cancelling)
+        let effects = w.send(.shapeEngineFinished(project: w.project, token: w.token, result: .success))
+        XCTAssertEqual(w.jobState, .committing)
+        XCTAssertEqual(effects, [.releaseEngine(w.key), .commitShape(project: w.project, token: w.token)])
+        let done = w.send(.shapeCommitFinished(project: w.project, token: w.token, error: nil))
+        XCTAssertEqual(w.jobState, .idle)
+        XCTAssertEqual(done, [])
+    }
+
+    func testFailureWhileCancellingDiscards() {
+        var w = ShapeWalker()
+        w.to(.decoding)
+        w.send(.shapeCancelRequested(project: w.project))
+        let effects = w.send(.shapeEngineFinished(project: w.project, token: w.token, result: .failure("boom")))
+        XCTAssertEqual(w.jobState, .idle)
+        XCTAssertEqual(effects, [.discardShapeStaging(project: w.project, token: w.token), .releaseEngine(w.key)])
+    }
+
     func testCancelHasNoEdgeFromMeshingOrCommitting() {
         var w = ShapeWalker()
         w.to(.meshing)

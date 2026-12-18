@@ -144,6 +144,8 @@ final class AppRuntime {
         paintViewPreviews[id] = nil
         lastShapeRunDetails[id] = nil
         lastPaintRunDetails[id] = nil
+        shapeStartedAt[id] = nil
+        lastShapeReport[id] = nil
         store.delete(id)
     }
 
@@ -215,6 +217,7 @@ final class AppRuntime {
             startShapeEngine(project: project, token: token)
 
         case .commitShape(let project, let token):
+            shapeStartedAt[project] = nil
             guard let (stagedToken, staged) = stagedShapes[project], stagedToken == token else {
                 dispatch(.shapeCommitFinished(project: project, token: token,
                                               error: "The run's staged files were lost."))
@@ -232,11 +235,13 @@ final class AppRuntime {
             }
 
         case .discardShapeStaging(let project, let token):
+            shapeStartedAt[project] = nil
             if let (stagedToken, staged) = stagedShapes[project], stagedToken == token {
                 stagedShapes[project] = nil
                 store.discardShapeRun(staged)
             }
             shapePreviews[project] = nil
+            lastShapeReport[project] = nil
             store.clearStreamFiles(for: project)
 
         // paint job
@@ -367,14 +372,14 @@ final class AppRuntime {
             },
             onPreview: { url in
                 Task { @MainActor in
-                    guard let self = bridge.runtime,
+                    guard let self = bridge.runtime, self.store.project(project) != nil,
                           self.state.shape[project]?.token == token else { return }
                     self.shapePreviews[project] = url
                 }
             },
             onReport: { report in
                 Task { @MainActor in
-                    guard let self = bridge.runtime,
+                    guard let self = bridge.runtime, self.store.project(project) != nil,
                           self.state.shape[project]?.token == token else { return }
                     self.lastShapeReport[project] = report
                 }
@@ -413,7 +418,7 @@ final class AppRuntime {
         }
         let onViews: (URL) -> Void = { url in
             Task { @MainActor in
-                guard let self = bridge.runtime,
+                guard let self = bridge.runtime, self.store.project(project) != nil,
                       self.state.paint[project]?.token == token else { return }
                 self.paintViewPreviews[project] = url
             }

@@ -188,11 +188,18 @@ enum AppReducer {
             let key = JobKey(kind: .shape, project: project, token: token)
             switch job.state {
             case .cancelling:
-                job.state = .idle
-                job.fraction = nil
-                state.shape[project] = job
-                effects.append(.discardShapeStaging(project: project, token: token))
-                effects += releaseEngine(&state, key)
+                if case .success = result {              // the engine finished anyway: keep the result
+                    job.state = .committing
+                    state.shape[project] = job
+                    effects += releaseEngine(&state, key)
+                    effects.append(.commitShape(project: project, token: token))
+                } else {
+                    job.state = .idle
+                    job.fraction = nil
+                    state.shape[project] = job
+                    effects.append(.discardShapeStaging(project: project, token: token))
+                    effects += releaseEngine(&state, key)
+                }
             case .loadingModel, .conditioning, .denoising, .decoding, .meshing:
                 switch result {
                 case .success:

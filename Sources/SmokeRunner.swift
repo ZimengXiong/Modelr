@@ -266,7 +266,7 @@ enum SmokeRunner {
             tag = "sheet"
             store.rename(project.id, to: "Smoke sheet")
             store.setInputMode(.sheet, for: project.id)
-            guard let url = store.setSheetImage(fromURL: URL(fileURLWithPath: sheetPath), for: project.id),
+            guard let url = await store.setSheetImage(fromURL: URL(fileURLWithPath: sheetPath), for: project.id),
                   let cg = SheetSplitter.loadCGImage(url) else { throw fail("sheet import failed") }
             let grid = SheetSplitter.guessGrid(cg)
             var regions = SheetSplitter.initialRegions(url: url, image: cg, grid: grid, ocr: true)
@@ -284,7 +284,7 @@ enum SmokeRunner {
             for pair in (env["MODELR_SMOKE_VIEWS"] ?? "").split(separator: ",") {
                 let kv = pair.split(separator: "=", maxSplits: 1).map(String.init)
                 guard kv.count == 2, let side = ViewSide(rawValue: kv[0]) else { throw fail("bad view spec \(pair)") }
-                store.setViewImage(fromURL: URL(fileURLWithPath: kv[1]), side: side, for: project.id)
+                await store.setViewImage(fromURL: URL(fileURLWithPath: kv[1]), side: side, for: project.id)
                 if let e = store.importErrors[project.id] { throw fail("view import failed: \(e)") }
             }
         }

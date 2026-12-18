@@ -203,12 +203,11 @@ enum ModelCatalog {
         }
         let m = model(id)
         let hub = fm.homeDirectoryForCurrentUser
-            .appendingPathComponent(".cache/huggingface/hub/models--\(m.repo.replacingOccurrences(of: "/", with: "--"))/snapshots")
-        if let snaps = try? fm.contentsOfDirectory(at: hub, includingPropertiesForKeys: nil) {
-            for snap in snaps {
-                let base = m.remoteSubfolder.map { snap.appendingPathComponent($0) } ?? snap
-                out.append(base.appendingPathComponent(file.path).resolvingSymlinksInPath())
-            }
+            .appendingPathComponent(".cache/huggingface/hub")
+        if let snapshot = pinnedHubCandidate(repo: m.repo, revision: m.revision,
+                                             subfolder: m.remoteSubfolder, filePath: file.path,
+                                             hubRoot: hub) {
+            out.append(snapshot)
         }
         for dir in (ProcessInfo.processInfo.environment["MODELR_WEIGHTS_SEARCH"] ?? "").split(separator: ":") {
             let d = URL(fileURLWithPath: String(dir), isDirectory: true)
@@ -216,6 +215,20 @@ enum ModelCatalog {
             out.append(d.appendingPathComponent(file.path))
         }
         return out
+    }
+
+    /// The Hugging Face hub cache candidate for one catalog file, restricted to the
+    /// snapshot folder whose name equals the pinned revision (other revisions may hold
+    /// different bytes). Nil when the catalog entry is not pinned.
+    static func pinnedHubCandidate(repo: String, revision: String?, subfolder: String?,
+                                   filePath: String, hubRoot: URL) -> URL? {
+        guard let revision, !revision.isEmpty else { return nil }
+        let repoDir = "models--\(repo.replacingOccurrences(of: "/", with: "--"))"
+        let snap = hubRoot.appendingPathComponent(repoDir, isDirectory: true)
+            .appendingPathComponent("snapshots", isDirectory: true)
+            .appendingPathComponent(revision, isDirectory: true)
+        let base = subfolder.map { snap.appendingPathComponent($0, isDirectory: true) } ?? snap
+        return base.appendingPathComponent(filePath).resolvingSymlinksInPath()
     }
 
     static func model(_ id: ModelID) -> CatalogModel {

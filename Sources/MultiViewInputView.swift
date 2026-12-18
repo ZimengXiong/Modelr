@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import ImageIO
 import UniformTypeIdentifiers
 
 // Input-mode UI: Single View (the original ImageDropView), Multi View (four tagged slots) and
@@ -27,32 +28,78 @@ struct InputModePicker: View {
     }
 }
 
-/// A file-backed image that reloads only when its path or version changes.
+/// A file-backed image that reloads only when its URL changes. Decode + downsampling run off
+/// the main thread; the thumbnail is sized to roughly twice the on-screen size.
 struct FileImage: View {
     let url: URL?
-    var reloadKey: Int = 0
+    @Environment(\.displayScale) private var displayScale
     @State private var image: NSImage?
 
     var body: some View {
-        Group {
-            if let image {
-                Image(nsImage: image).resizable().scaledToFit()
-            } else {
-                Color.clear
+        GeometryReader { geo in
+            let side = max(geo.size.width, geo.size.height)
+            let scale = displayScale
+            Group {
+                if let image {
+                    Image(nsImage: image).resizable().scaledToFit()
+                } else {
+                    Color.clear
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .task(id: url?.path) {
+                guard let url else {
+                    image = nil
+                    return
+                }
+                let maxPixel = side > 1 ? Int((side * scale * 2).rounded()) : 1024
+                let cg = await Task.detached(priority: .userInitiated) {
+                    FileImage.loadThumbnail(url, maxPixelSize: max(maxPixel, 64))
+                }.value
+                guard !Task.isCancelled else { return }
+                image = cg.map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
             }
         }
-        .task(id: "\(url?.path ?? "-")#\(reloadKey)") {
-            image = url.flatMap { (try? Data(contentsOf: $0)).flatMap(NSImage.init(data:)) }
-        }
+    }
+
+    nonisolated private static func loadThumbnail(_ url: URL, maxPixelSize: Int) -> CGImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary)
     }
 }
 
 // MARK: - Multi View
 
+/// Serial async gate: at most one full-res view import (load + Vision cutout) runs at a time;
+/// the rest wait in order while their tiles show a spinner.
+private actor ImportGate {
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        if !busy { busy = true; return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        if waiters.isEmpty { busy = false } else { waiters.removeFirst().resume() }
+    }
+}
+
+private let viewImportGate = ImportGate()
+
 struct MultiViewInputView: View {
     @Environment(ProjectStore.self) private var store
     let project: Project
     var locked: Bool
+    @State private var importing: Set<ViewSide> = []
+    @State private var errorMessage: String?
 
     var body: some View {
         VStack(spacing: 10) {
@@ -61,6 +108,11 @@ struct MultiViewInputView: View {
                 GridRow { tile(.left); tile(.right) }
             }
             footnote
+            if let errorMessage {
+                Label(errorMessage, systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
         .padding(16)
     }
@@ -68,20 +120,39 @@ struct MultiViewInputView: View {
     private func tile(_ side: ViewSide) -> some View {
         ViewSlotTile(side: side,
                      url: store.viewImageURL(side, for: project),
-                     reloadKey: store.inputVersion(project.id),
                      occupied: Set(project.viewImages.keys),
                      locked: locked,
-                     onImport: { dropped in
-                         switch dropped {
-                         case .url(let u): store.setViewImage(fromURL: u, side: side, for: project.id)
-                         case .image(let img):
-                             if let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                                 store.setViewImage(cg, side: side, for: project.id)
-                             }
-                         }
-                     },
+                     importing: importing.contains(side),
+                     onImport: { dropped in importView(dropped, side: side) },
                      onRemove: { store.removeViewImage(side, for: project.id) },
                      onMove: { to in store.moveViewImage(side, to: to, for: project.id) })
+    }
+
+    /// Import off the main thread (load, Vision cutout, PNG encode live in ProjectStore's
+    /// async setters) and show a spinner on that tile until it finishes.
+    private func importView(_ dropped: DroppedImage, side: ViewSide) {
+        guard !importing.contains(side) else { return }
+        let id = project.id
+        importing.insert(side)
+        errorMessage = nil
+        Task {
+            await viewImportGate.acquire()
+            switch dropped {
+            case .url(let u):
+                // Hold security-scoped access until the async import has finished reading.
+                let scoped = u.startAccessingSecurityScopedResource()
+                await store.setViewImage(fromURL: u, side: side, for: id)
+                if scoped { u.stopAccessingSecurityScopedResource() }
+            case .image(let img):
+                if let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                    await store.setViewImage(cg, side: side, for: id)
+                } else {
+                    errorMessage = "Couldn't read the dropped image."
+                }
+            }
+            await viewImportGate.release()
+            importing.remove(side)
+        }
     }
 
     private var footnote: some View {
@@ -101,21 +172,24 @@ struct MultiViewInputView: View {
 private struct ViewSlotTile: View {
     let side: ViewSide
     let url: URL?
-    let reloadKey: Int
     let occupied: Set<ViewSide>
     let locked: Bool
+    let importing: Bool
     let onImport: (DroppedImage) -> Void
     let onRemove: () -> Void
     let onMove: (ViewSide) -> Void
     @State private var targeted = false
     @State private var showImporter = false
+    @State private var importError: String?
+
+    private var busy: Bool { locked || importing }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(.quaternary.opacity(url == nil ? 0.35 : 0.2))
             if let url {
-                FileImage(url: url, reloadKey: reloadKey).padding(14)
+                FileImage(url: url).padding(14)
             } else {
                 VStack(spacing: 6) {
                     Image(systemName: "plus.viewfinder").font(.system(size: 22, weight: .light))
@@ -124,7 +198,13 @@ private struct ViewSlotTile: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
-                .onTapGesture { if !locked { showImporter = true } }
+                .onTapGesture { if !busy { showImporter = true } }
+            }
+            if importing {
+                ProgressView().controlSize(.small)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(.ultraThinMaterial.opacity(0.5))
+                    .allowsHitTesting(false)
             }
             HStack {
                 Text(side.label)
@@ -132,7 +212,7 @@ private struct ViewSlotTile: View {
                     .padding(.horizontal, 8).padding(.vertical, 3)
                     .background(.ultraThinMaterial, in: Capsule())
                 Spacer()
-                if url != nil && !locked { menu }
+                if url != nil && !busy { menu }
             }
             .padding(8)
         }
@@ -143,15 +223,25 @@ private struct ViewSlotTile: View {
         )
         .frame(minWidth: 120, maxWidth: .infinity, minHeight: 120, maxHeight: .infinity)
         .onDrop(of: [.fileURL, .image], isTargeted: $targeted) { providers in
-            guard !locked else { return false }
+            guard !busy else { return false }
             return Self.handleDrop(providers, onImport)
         }
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.image]) { result in
-            if case .success(let u) = result {
-                let scoped = u.startAccessingSecurityScopedResource()
-                defer { if scoped { u.stopAccessingSecurityScopedResource() } }
+            switch result {
+            case .success(let u):
                 onImport(.url(u))
+            case .failure(let error):
+                if (error as NSError).code != NSUserCancelledError {
+                    importError = error.localizedDescription
+                }
             }
+        }
+        .alert("Couldn't import image", isPresented: Binding(
+            get: { importError != nil },
+            set: { if !$0 { importError = nil } })) {
+            Button("OK", role: .cancel) { importError = nil }
+        } message: {
+            Text(importError ?? "")
         }
         .help("\(side.label) view: \(side.hint.lowercased())")
     }
@@ -175,6 +265,7 @@ private struct ViewSlotTile: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
+        .accessibilityLabel("\(side.label) view options")
     }
 
     static func handleDrop(_ providers: [NSItemProvider], _ onImport: @escaping (DroppedImage) -> Void) -> Bool {
@@ -207,8 +298,11 @@ struct SheetInputView: View {
 
     @State private var draft: [SheetRegion] = []
     @State private var working = false
+    @State private var activeExtracts = 0
+    @State private var extractGeneration = 0
     @State private var message: String?
     @State private var showImporter = false
+    @State private var importingSheet = false
 
     private var sheetURL: URL? { store.sheetImageURL(for: project) }
 
@@ -217,13 +311,9 @@ struct SheetInputView: View {
             if let sheetURL {
                 editor(sheetURL)
             } else {
-                ImageDropView(imageURL: nil) { dropped in
-                    let url: URL?
-                    switch dropped {
-                    case .url(let u): url = store.setSheetImage(fromURL: u, for: project.id)
-                    case .image(let img): url = store.setSheetImage(img, for: project.id)
-                    }
-                    if let url { split(url, grid: nil, ocr: true) }
+                ImageDropView(imageURL: nil) { dropped in importSheet(dropped) }
+                .overlay {
+                    if importingSheet { ProgressView().controlSize(.small) }
                 }
                 .overlay(alignment: .bottom) {
                     Text("Drop one image with up to four views (2 × 2, 1 × 4 or 4 × 1)")
@@ -233,6 +323,32 @@ struct SheetInputView: View {
         }
         .onAppear { draft = project.sheetRegions }
         .onChange(of: project.sheetRegions) { _, new in draft = new }
+    }
+
+    /// Copy/encode the sheet off the main thread (async store setter), then split it.
+    private func importSheet(_ dropped: DroppedImage) {
+        guard !importingSheet else { return }
+        importingSheet = true
+        message = nil
+        let id = project.id
+        Task {
+            let url: URL?
+            switch dropped {
+            case .url(let u):
+                // Hold security-scoped access until the async copy has finished reading.
+                let scoped = u.startAccessingSecurityScopedResource()
+                url = await store.setSheetImage(fromURL: u, for: id)
+                if scoped { u.stopAccessingSecurityScopedResource() }
+            case .image(let img):
+                url = await store.setSheetImage(img, for: id)
+            }
+            importingSheet = false
+            if let url {
+                split(url, grid: nil, ocr: true)
+            } else {
+                message = store.importErrors[id] ?? "Couldn't import the sheet image."
+            }
+        }
     }
 
     private func editor(_ url: URL) -> some View {
@@ -250,13 +366,15 @@ struct SheetInputView: View {
                 } label: { Label("Detect Labels", systemImage: "text.viewfinder") }
                     .help("Re-split the grid and read view labels with Apple Vision (OCR)")
                 Spacer()
-                if working { ProgressView().controlSize(.small) }
+                if working || importingSheet || activeExtracts > 0 { ProgressView().controlSize(.small) }
                 Button { showImporter = true } label: { Image(systemName: "photo.badge.plus") }
                     .help("Replace the sheet image")
+                    .accessibilityLabel("Replace sheet image")
             }
-            .disabled(locked || working)
+            .disabled(locked || working || importingSheet)
 
-            SheetCanvas(url: url, regions: $draft, locked: locked || working) { edited in
+            SheetCanvas(url: url, regions: $draft, locked: locked || working || importingSheet,
+                        onReplace: { showImporter = true }) { edited in
                 reextract(url, regions: edited)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -271,10 +389,13 @@ struct SheetInputView: View {
         }
         .padding(16)
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.image]) { result in
-            if case .success(let u) = result {
-                let scoped = u.startAccessingSecurityScopedResource()
-                defer { if scoped { u.stopAccessingSecurityScopedResource() } }
-                if let dest = store.setSheetImage(fromURL: u, for: project.id) { split(dest, grid: nil, ocr: true) }
+            switch result {
+            case .success(let u):
+                importSheet(.url(u))
+            case .failure(let error):
+                if (error as NSError).code != NSUserCancelledError {
+                    message = error.localizedDescription
+                }
             }
         }
     }
@@ -287,8 +408,7 @@ struct SheetInputView: View {
                     ZStack {
                         RoundedRectangle(cornerRadius: 8).fill(.quaternary.opacity(0.3))
                         if let side = region.side {
-                            FileImage(url: store.viewImageURL(side, for: project),
-                                      reloadKey: store.inputVersion(project.id)).padding(4)
+                            FileImage(url: store.viewImageURL(side, for: project)).padding(4)
                         } else {
                             Image(systemName: "questionmark").foregroundStyle(.tertiary)
                         }
@@ -329,16 +449,23 @@ struct SheetInputView: View {
     private func split(_ url: URL, grid: SheetGrid?, ocr: Bool) {
         working = true
         message = nil
+        extractGeneration += 1
+        let generation = extractGeneration
         let id = project.id
         Task.detached(priority: .userInitiated) {
             guard let cg = SheetSplitter.loadCGImage(url) else {
-                await MainActor.run { working = false; message = "Couldn't read the sheet image." }
+                await MainActor.run {
+                    guard generation == extractGeneration else { return }
+                    working = false
+                    message = "Couldn't read the sheet image."
+                }
                 return
             }
             let g = grid ?? SheetSplitter.guessGrid(cg)
             let regions = SheetSplitter.initialRegions(url: url, image: cg, grid: g, ocr: ocr)
             let views = SheetSplitter.extract(url: url, image: cg, regions: regions)
             await MainActor.run {
+                guard generation == extractGeneration else { return }
                 store.applySheetSplit(grid: g, regions: regions, views: views, for: id)
                 working = false
                 let unassigned = regions.filter { $0.side == nil }.count
@@ -348,17 +475,55 @@ struct SheetInputView: View {
         }
     }
 
+    /// Re-extract only the regions whose rect or side changed; unchanged views keep their file
+    /// on disk. Last commit wins: an older extraction that finishes late is dropped (generation
+    /// check), so the editor stays interactive between drags instead of locking on every commit.
     private func reextract(_ url: URL, regions: [SheetRegion]) {
-        working = true
         let id = project.id, grid = project.sheetGrid ?? .grid2x2
+        let previous = project.sheetRegions
+        let previousByID = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        // Unchanged region (same id, rect and side) with an existing PNG on disk: keep it.
+        let keptSides = Set(regions.compactMap { r -> ViewSide? in
+            guard let side = r.side, let old = previousByID[r.id],
+                  old.side == side, old.rect == r.rect,
+                  store.viewImageURL(side, for: project) != nil else { return nil }
+            return side
+        })
+        let toExtract = regions.filter { r in
+            guard let side = r.side else { return false }
+            return !keptSides.contains(side)
+        }
+
+        // A newer commit supersedes any in-flight older one, even when it changes nothing.
+        extractGeneration += 1
+        let generation = extractGeneration
+        let unchanged = previous.count == regions.count && toExtract.isEmpty
+            && regions.allSatisfy { r in
+                previousByID[r.id].map { $0.side == r.side && $0.rect == r.rect } ?? false
+            }
+        if unchanged { return }
+
+        activeExtracts += 1
+        message = nil
         Task.detached(priority: .userInitiated) {
-            guard let cg = SheetSplitter.loadCGImage(url) else { await MainActor.run { working = false }; return }
-            let views = SheetSplitter.extract(url: url, image: cg, regions: regions)
+            var views: [ViewSide: Data] = [:]
+            if !toExtract.isEmpty {
+                guard let cg = SheetSplitter.loadCGImage(url) else {
+                    await MainActor.run {
+                        activeExtracts -= 1
+                        if generation == extractGeneration { message = "Couldn't read the sheet image." }
+                    }
+                    return
+                }
+                views = SheetSplitter.extract(url: url, image: cg, regions: toExtract)
+            }
             await MainActor.run {
-                store.applySheetSplit(grid: grid, regions: regions, views: views, for: id)
-                working = false
+                activeExtracts -= 1
+                guard generation == extractGeneration else { return }
+                store.applySheetSplit(grid: grid, regions: regions, views: views, unchangedSides: keptSides, for: id)
                 let assigned = regions.filter { $0.side != nil }
-                message = assigned.count > views.count ? "Some cells had no object after background removal: adjust their crop." : nil
+                message = assigned.count > views.count + keptSides.count
+                    ? "Some cells had no object after background removal: adjust their crop." : nil
             }
         }
     }
@@ -369,26 +534,78 @@ private struct SheetCanvas: View {
     let url: URL
     @Binding var regions: [SheetRegion]
     let locked: Bool
+    let onReplace: () -> Void
     let onCommit: ([SheetRegion]) -> Void
     @State private var size: CGSize?
-    @State private var dragStart: [Int: CGRect] = [:]
+    @State private var loadFailed = false
+    @GestureState private var dragStart: DragStart?
+
+    private struct DragStart {
+        let id: Int
+        let rect: CGRect
+    }
+
+    private static let minSide: CGFloat = 24
 
     var body: some View {
-        GeometryReader { geo in
-            let img = size ?? CGSize(width: 1, height: 1)
-            let scale = min(geo.size.width / img.width, geo.size.height / img.height)
-            let origin = CGPoint(x: (geo.size.width - img.width * scale) / 2, y: (geo.size.height - img.height * scale) / 2)
-            ZStack(alignment: .topLeading) {
-                FileImage(url: url)
-                    .frame(width: img.width * scale, height: img.height * scale)
-                    .offset(x: origin.x, y: origin.y)
-                ForEach(regions) { r in
-                    regionView(r, scale: scale, origin: origin, imageSize: img)
+        Group {
+            if let size {
+                GeometryReader { geo in
+                    canvas(imageSize: size, container: geo.size)
                 }
+            } else if loadFailed {
+                VStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.title3).foregroundStyle(.orange)
+                    Text("Couldn't read the sheet image")
+                        .font(.callout)
+                    Button("Replace…", action: onReplace)
+                        .disabled(locked)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .task(id: url.path) {
-            if let cg = SheetSplitter.loadCGImage(url) { size = CGSize(width: cg.width, height: cg.height) }
+            size = nil
+            loadFailed = false
+            let loaded = await Task.detached(priority: .userInitiated) {
+                SheetCanvas.orientedPixelSize(url)
+            }.value
+            guard !Task.isCancelled else { return }
+            if let loaded {
+                size = CGSize(width: max(loaded.width, 1), height: max(loaded.height, 1))
+            } else {
+                loadFailed = true
+            }
+        }
+    }
+
+    /// Pixel size in the upright (EXIF-oriented) space SheetSplitter/BackgroundRemover load into,
+    /// read from image properties without decoding the pixels.
+    nonisolated private static func orientedPixelSize(_ url: URL) -> CGSize? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+              let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+              w > 0, h > 0 else { return nil }
+        let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        return (5...8).contains(orientation) ? CGSize(width: h, height: w) : CGSize(width: w, height: h)
+    }
+
+    private func canvas(imageSize img: CGSize, container: CGSize) -> some View {
+        let scale = min(container.width / img.width, container.height / img.height)
+        let origin = CGPoint(x: (container.width - img.width * scale) / 2,
+                             y: (container.height - img.height * scale) / 2)
+        return ZStack(alignment: .topLeading) {
+            FileImage(url: url)
+                .frame(width: img.width * scale, height: img.height * scale)
+                .offset(x: origin.x, y: origin.y)
+            ForEach(regions) { r in
+                regionView(r, scale: scale, origin: origin, imageSize: img)
+            }
         }
     }
 
@@ -415,6 +632,7 @@ private struct SheetCanvas: View {
                 .offset(x: rect.width - 8, y: rect.height - 8)
                 .gesture(drag(r.id, scale: scale, imageSize: imageSize, resize: true))
                 .help("Drag to resize the crop")
+                .accessibilityLabel("Resize \(r.side?.label ?? "unassigned") crop")
         }
         .frame(width: rect.width, height: rect.height, alignment: .topLeading)
         .offset(x: rect.minX, y: rect.minY)
@@ -423,23 +641,37 @@ private struct SheetCanvas: View {
 
     private func drag(_ id: Int, scale: CGFloat, imageSize: CGSize, resize: Bool) -> some Gesture {
         DragGesture(minimumDistance: 2)
+            .updating($dragStart) { _, start, _ in
+                guard start == nil, let i = regions.firstIndex(where: { $0.id == id }) else { return }
+                start = DragStart(id: id, rect: regions[i].rect)
+            }
             .onChanged { g in
-                guard let i = regions.firstIndex(where: { $0.id == id }) else { return }
-                let start = dragStart[id] ?? regions[i].rect
-                if dragStart[id] == nil { dragStart[id] = start }
+                guard let start = dragStart, start.id == id,
+                      let i = regions.firstIndex(where: { $0.id == id }) else { return }
                 let dx = g.translation.width / scale, dy = g.translation.height / scale
-                var r = start
+                var r = start.rect
                 if resize {
-                    r.size.width = max(24, min(imageSize.width - r.minX, start.width + dx))
-                    r.size.height = max(24, min(imageSize.height - r.minY, start.height + dy))
+                    // Clamp the origin first, then the size, so the box never leaves the image.
+                    r.origin.x = max(0, min(r.origin.x, max(0, imageSize.width - Self.minSide)))
+                    r.origin.y = max(0, min(r.origin.y, max(0, imageSize.height - Self.minSide)))
+                    r.size.width = max(Self.minSide,
+                                       min(imageSize.width - r.origin.x, start.rect.width + dx))
+                    r.size.height = max(Self.minSide,
+                                        min(imageSize.height - r.origin.y, start.rect.height + dy))
                 } else {
-                    r.origin.x = max(0, min(imageSize.width - r.width, start.minX + dx))
-                    r.origin.y = max(0, min(imageSize.height - r.height, start.minY + dy))
+                    r.size.width = min(max(r.size.width, Self.minSide), imageSize.width)
+                    r.size.height = min(max(r.size.height, Self.minSide), imageSize.height)
+                    r.origin.x = max(0, min(imageSize.width - r.size.width, start.rect.minX + dx))
+                    r.origin.y = max(0, min(imageSize.height - r.size.height, start.rect.minY + dy))
                 }
-                regions[i].rect = r.integral
+                var snapped = r.integral
+                snapped.origin.x = max(0, min(snapped.origin.x, imageSize.width - Self.minSide))
+                snapped.origin.y = max(0, min(snapped.origin.y, imageSize.height - Self.minSide))
+                snapped.size.width = max(Self.minSide, min(snapped.width, imageSize.width - snapped.origin.x))
+                snapped.size.height = max(Self.minSide, min(snapped.height, imageSize.height - snapped.origin.y))
+                regions[i].rect = snapped
             }
             .onEnded { _ in
-                dragStart[id] = nil
                 onCommit(regions)
             }
     }
