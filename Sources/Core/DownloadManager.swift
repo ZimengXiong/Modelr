@@ -185,9 +185,7 @@ final class DownloadManager: @unchecked Sendable {
                         catch { linked = false }
                     }
                     if linked {
-                        lock.lock()
-                        linkedLocalSources[Self.localKey(model, file)] = src
-                        lock.unlock()
+                        lock.withLock { linkedLocalSources[Self.localKey(model, file)] = src }
                         completedBytes += file.bytes
                         var p = DownloadProgress()
                         p.fileIndex = index + 1; p.fileCount = cat.files.count
@@ -334,17 +332,17 @@ final class DownloadManager: @unchecked Sendable {
                                               return sessionVerified.contains(key) }()
                 if alreadyVerified { continue }
                 if let digest = try? Self.sha256(of: final), digest == file.sha256 {
-                    lock.lock()
-                    sessionVerified.insert(key)
-                    linkedLocalSources.removeValue(forKey: key)
-                    lock.unlock()
+                    lock.withLock {
+                        sessionVerified.insert(key)
+                        _ = linkedLocalSources.removeValue(forKey: key)
+                    }
                 } else {
                     try? FileManager.default.removeItem(at: final)
-                    lock.lock()
-                    if let src = linkedLocalSources.removeValue(forKey: key) {
-                        failedLocalSources.insert(Self.localSourceKey(model, file, src))
+                    lock.withLock {
+                        if let src = linkedLocalSources.removeValue(forKey: key) {
+                            failedLocalSources.insert(Self.localSourceKey(model, file, src))
+                        }
                     }
-                    lock.unlock()
                     if error == nil { error = "\(file.path) failed checksum verification." }
                     // keep verifying: every bad linked local source must be marked failed
                 }
