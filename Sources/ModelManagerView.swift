@@ -18,12 +18,54 @@ struct SettingsView: View {
 struct ModelManagerView: View {
     @Environment(AppRuntime.self) private var runtime
     @State private var importTarget: ModelID?
+    @State private var group: ModelGroup = .single
+
+    /// Models grouped by what they are for, one segmented tab each.
+    enum ModelGroup: String, CaseIterable, Identifiable {
+        case single, multiView, paint
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .single: return "Single image"
+            case .multiView: return "Multi-view"
+            case .paint: return "Paint"
+            }
+        }
+        var models: [ModelID] {
+            switch self {
+            case .single: return [.shapeSmall, .shapeLarge]
+            case .multiView: return [.shapeMultiview, .shapeMultiviewFast, .shapeMultiviewStandard]
+            case .paint: return [.paintSmall, .paintLarge]
+            }
+        }
+        var footnote: String {
+            switch self {
+            case .single: return "Shape from one photo."
+            case .multiView: return "Shape from 1–4 views or an image sheet. Turbo is fastest (5 steps), Fast adds detail (30 steps), Standard is best but slowest (30 steps, full guidance)."
+            case .paint: return "Color texture for a finished shape (not needed for 3D printing)."
+            }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(ModelID.allCases) { model in
+            Picker("", selection: $group) {
+                ForEach(ModelGroup.allCases) { g in
+                    let n = g.models.filter { runtime.state.installState($0).isInstalled }.count
+                    Text("\(g.title) \(n)/\(g.models.count)").tag(g)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 20)
+            .padding(.top, 8)
+            Text(group.footnote)
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)   // wrap, never truncate
+                .padding(.horizontal, 20).padding(.top, 6)
+            ForEach(group.models) { model in
                 ModelRow(model: model, importTarget: $importTarget)
-                if model != ModelID.allCases.last {
+                if model != group.models.last {
                     Divider().padding(.leading, 16)
                 }
             }
@@ -101,8 +143,14 @@ private struct ModelRow: View {
             .frame(width: 108)
 
         case .queued:
-            Text("Waiting…").font(.caption).foregroundStyle(.secondary)
-                .frame(width: 108, alignment: .trailing)
+            // Waiting for the single download slot: leave the queue (and drop any resumed partials).
+            HStack(spacing: 8) {
+                Text("Waiting…").font(.caption).foregroundStyle(.secondary)
+                Button { runtime.cancelInstall(model) } label: {
+                    Text("Cancel")
+                }
+                .help("Remove from the download queue")
+            }
 
         case .downloading:
             Button { runtime.pauseInstall(model) } label: {
@@ -112,7 +160,7 @@ private struct ModelRow: View {
 
         case .paused:
             HStack(spacing: 8) {
-                Button("Cancel", role: .destructive) { runtime.removeInstall(model) }
+                Button("Cancel", role: .destructive) { runtime.cancelInstall(model) }
                 Button { runtime.resumeInstall(model) } label: {
                     Text("Resume")
                 }

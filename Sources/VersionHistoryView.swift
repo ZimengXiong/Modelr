@@ -63,6 +63,7 @@ struct VersionHistoryView: View {
                 HStack(spacing: 5) {
                     Text(metaLine(gen))
                     if gen.removeBackground { Text("· cut out") }
+                    if let v = gen.viewFilesRaw, !v.isEmpty { Text("· \(v.count) view\(v.count == 1 ? "" : "s")") }
                 }
                 .font(.caption2).foregroundStyle(.secondary)
                 Text(subtitle(gen)).font(.caption2).foregroundStyle(.tertiary)

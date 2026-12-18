@@ -336,6 +336,62 @@ final class DownloadManagerTests: XCTestCase {
         }, "expected size rejection: \(sink.all)")
         XCTAssertFalse(manager.isInstalledOnDisk(.shapeSmall))
     }
+
+    // MARK: local source reuse / symlinked import
+
+    func testFailedLocalSourceHashFallsBackToNetworkOnRetry() throws {
+        let data = payload(8 * 1024, seed: 21)
+        let cat = catalog(files: [("model.fp16.safetensors", data)])
+        let bad = root.appendingPathComponent("bad-copy/model.fp16.safetensors")
+        try FileManager.default.createDirectory(at: bad.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try payload(data.count, seed: 99).write(to: bad)   // same size, wrong sha256
+
+        var config = DownloadManager.Configuration(rootDir: root)
+        config.catalog = { _ in cat }
+        config.remoteURL = { [server] _, file in server!.url(for: file.path) }
+        config.localSources = { _, _ in [bad] }
+        config.session = URLSession(configuration: .ephemeral)
+        let manager = DownloadManager(configuration: config) { [sink] event in sink!.append(event) }
+
+        manager.start(.shapeSmall, attempt: 1)
+        XCTAssertTrue(sink.wait { $0.contains(.downloadCompleted(.shapeSmall, attempt: 1)) })
+        manager.verify(.shapeSmall, attempt: 1)
+        XCTAssertTrue(sink.wait { events in
+            events.contains {
+                if case .verifyFinished(.shapeSmall, 1, let error) = $0 { return error != nil }
+                return false
+            }
+        }, "local copy should fail checksum: \(sink.all)")
+        XCTAssertEqual(server.requests.count, 0, "first attempt reused the local copy")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: bad.path), "source is never modified")
+
+        manager.start(.shapeSmall, attempt: 2)
+        XCTAssertTrue(sink.wait { $0.contains(.downloadCompleted(.shapeSmall, attempt: 2)) },
+                      "retry should download: \(sink.all)")
+        manager.verify(.shapeSmall, attempt: 2)
+        XCTAssertTrue(sink.wait { $0.contains(.verifyFinished(.shapeSmall, attempt: 2, error: nil)) },
+                      "downloaded copy should verify: \(sink.all)")
+        XCTAssertEqual(server.requests.count, 1, "retry skipped the failed local source and used the network")
+        XCTAssertEqual(try Data(contentsOf: fileURL("model.fp16.safetensors")), data)
+    }
+
+    func testImportFollowsSymlinkedSourceFile() throws {
+        let a = payload(24 * 1024, seed: 23)
+        let cat = catalog(files: [("model.fp16.safetensors", a)])
+        let target = root.appendingPathComponent("real-target.safetensors")
+        try a.write(to: target)
+        let source = root.appendingPathComponent("import-symlink", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: source.appendingPathComponent("model.fp16.safetensors"), withDestinationURL: target)
+
+        let manager = makeManager(cat)
+        manager.importWeights(for: .shapeSmall, from: source)
+        XCTAssertTrue(sink.wait { $0.contains(.importWeightsFinished(.shapeSmall, error: nil)) },
+                      "symlinked import should succeed: \(sink.all)")
+        XCTAssertTrue(manager.isInstalledOnDisk(.shapeSmall))
+    }
 }
 
 /// Byte sink that simulates ENOSPC after a quota — deterministic disk-full.

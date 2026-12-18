@@ -14,6 +14,8 @@ struct ProjectDetailView: View {
     @State private var showHistory = false
     @State private var showPaintSettings = false
     @State private var editorInputs: MaskEditorInputs?
+    @State private var renaming = false
+    @State private var draftName = ""
 
     // Touch-up editor state (controls live in the top toolbar while editing).
     @State private var tool: MaskTool = .brush
@@ -64,10 +66,77 @@ struct ProjectDetailView: View {
             .animation(.easeInOut(duration: 0.2), value: editorInputs?.id)
             .animation(.easeInOut(duration: 0.25), value: paintMode)
         }
-        .navigationTitle(project.name)
+        .modifier(CustomToolbarTitle(name: project.name))
+        // Follow installs/removals and mode switches so the picker never sits on a missing model.
+        .task(id: usableModelKey) { ensureUsableShapeModel() }
         .toolbar {
+            ToolbarItem(placement: .navigation) { titleView }
+            // Push every other item to the trailing edge.
+            if #available(macOS 26.0, *) {
+                ToolbarSpacer(.flexible)
+            } else {
+                ToolbarItem(placement: .navigation) { Spacer() }
+            }
             if isEditingMask { editToolbar } else { normalToolbar }
         }
+    }
+
+    /// The project name in the toolbar, with a pencil to rename it in place.
+    /// Return or clicking away saves, Escape cancels.
+    @ViewBuilder
+    private var titleView: some View {
+        if renaming {
+            HStack(spacing: 6) {
+                AutoFocusTextField(text: $draftName, placeholder: "Project name",
+                                   onEnd: commitRename, onCancel: { renaming = false })
+                    .frame(width: 220)
+                Button(action: commitRename) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.white, .green)
+                }
+                .buttonStyle(.borderless)
+                .help("Save name (Return)")
+                .accessibilityLabel("Save name")
+                // `renaming = false` first: the field then ends editing, and commitRename skips.
+                Button { renaming = false } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.white, .secondary)
+                }
+                .buttonStyle(.borderless)
+                .help("Cancel (Esc)")
+                .accessibilityLabel("Cancel rename")
+            }
+        } else {
+            HStack(spacing: 4) {
+                Text(project.name)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .onTapGesture(count: 2, perform: startRename)
+                Button(action: startRename) {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .help("Rename project")
+                .accessibilityLabel("Rename project")
+            }
+        }
+    }
+
+    private func startRename() {
+        draftName = project.name
+        renaming = true
+    }
+
+    private func commitRename() {
+        guard renaming else { return }
+        store.rename(project.id, to: draftName)   // ignores an empty name
+        renaming = false
     }
 
     /// Show the paint strip while painting, on a paint error, or when viewing a paint
@@ -78,15 +147,43 @@ struct ProjectDetailView: View {
         return project.currentGeneration?.kind == .paint
     }
 
+    /// Input pane: the mode picker over the mode's input UI.
     private var imagePane: some View {
+        VStack(spacing: 0) {
+            InputModePicker(project: project, disabled: shapeJob.isRunning || isEditingMask)
+                .padding(.top, 12)
+            switch project.inputMode {
+            case .single: singleImagePane
+            case .multiView: MultiViewInputView(project: project, locked: shapeJob.isRunning)
+            case .sheet: SheetInputView(project: project, locked: shapeJob.isRunning)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if project.inputMode != .single, let importError = store.importErrors[project.id] {
+                Label(importError, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .padding(10)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                    .padding(12)
+                    .onTapGesture { store.clearImportError(project.id) }
+            }
+        }
+    }
+
+    private var singleImagePane: some View {
         ZStack(alignment: .topTrailing) {
             ImageDropView(imageURL: store.imageURL(for: project),
-                          reloadKey: store.inputVersion(project.id)) { dropped in
-                switch dropped {
-                case .url(let url):   store.setImage(fromURL: url, for: project.id)
-                case .image(let img): store.setImage(img, for: project.id)
-                }
-            }
+                          reloadKey: store.inputVersion(project.id),
+                          onDrop: { dropped in
+                              switch dropped {
+                              case .url(let url):   store.setImage(fromURL: url, for: project.id)
+                              case .image(let img): store.setImage(img, for: project.id)
+                              }
+                          },
+                          onTryExample: Examples.single.map { url in
+                              { store.setImage(fromURL: url, for: project.id) }
+                          },
+                          locked: shapeJob.isRunning)
             if store.imageURL(for: project) != nil {
                 if !project.removeBackground {
                     badge("Remove background?", system: "person.crop.rectangle.badge.xmark", prominent: true) {
@@ -141,8 +238,7 @@ struct ProjectDetailView: View {
                 MeshViewer(content: textured)
             }
             paintStatusOverlay
-            exportOverlay(meshURL: paintExportSource?.mesh, texture: paintExportSource?.texture,
-                          metallicRoughness: paintExportSource?.mr)
+            historyOverlay
         }
     }
 
@@ -228,72 +324,188 @@ struct ProjectDetailView: View {
 
     @ToolbarContentBuilder
     private var normalToolbar: some ToolbarContent {
-        // Island 1 — version history
-        if !project.generations.isEmpty {
-            ToolbarItem(placement: .primaryAction) {
-                Button { showHistory = true } label: {
-                    Image(systemName: "clock.arrow.circlepath")
-                }
-                .help("Version history")
-                .popover(isPresented: $showHistory, arrowEdge: .bottom) {
-                    VersionHistoryView(projectID: project.id, onClose: { showHistory = false })
-                        .environment(store)
-                }
-            }
-            if #available(macOS 26.0, *) {
-                ToolbarSpacer(.fixed, placement: .primaryAction)
-            }
-        }
-
-        // Island 2 — SHAPE: section icon + setting · | · action
+        // Island 2 — SHAPE setup: which model, and how hard it works.
         ToolbarItem(placement: .primaryAction) {
             HStack(spacing: 12) {
-                configButton(settingsLabel, icon: "cube", disabled: shapeJob.isRunning) {
+                shapeModelMenu
+                Divider().frame(height: 18)
+                configButton(settingsLabel, icon: "slider.horizontal.3", disabled: shapeJob.isRunning) {
                     showSettings = true
                 }
-                .help("Shape model & quality")
+                .help("Quality, steps, memory")
                 .popover(isPresented: $showSettings, arrowEdge: .bottom) {
                     ModelSettingsPopover(projectID: project.id).environment(store)
                 }
-                Divider().frame(height: 18)
-                shapeActionButton
             }
             .padding(.horizontal, 10)
         }
 
-        // Island 3 — PAINT: same template, paint-colored action. Visible as soon as
-        // the project has an image so the pipeline is discoverable; the action is
-        // gated (with a reason tooltip) until a shape mesh exists (§5, edge states).
-        if store.imageURL(for: project) != nil || project.currentGeneration != nil {
+        // Island 3 — PAINT setup: texture model/quality (incl. "Paint after Generate") and a
+        // manual re-paint. Without a paint model it collapses to one "Add Color" entry point.
+        if store.hasShapeInput(project) || project.currentGeneration != nil {
             if #available(macOS 26.0, *) {
                 ToolbarSpacer(.fixed, placement: .primaryAction)
             }
             ToolbarItem(placement: .primaryAction) {
-                HStack(spacing: 12) {
-                    configButton(paintLabel, icon: "paintpalette", disabled: paintJob.isRunning) {
-                        showPaintSettings = true
-                    }
-                    .help("Paint settings")
-                    .popover(isPresented: $showPaintSettings, arrowEdge: .bottom) {
-                        PaintSettingsPopover(projectID: project.id).environment(store)
-                    }
-                    Divider().frame(height: 18)
-                    paintActionButton
-                }
-                .padding(.horizontal, 10)
-                // .help on the island (not the disabled pill): macOS suppresses help
-                // tags on disabled controls, and the reason must stay discoverable.
-                .help(hasShapeMesh || paintJob.isRunning ? "" : "Generate a shape first")
+                paintIsland
+            }
+        }
+
+        // Island 4 — the primary actions, always last and always present: make, then take out.
+        if #available(macOS 26.0, *) {
+            ToolbarSpacer(.fixed, placement: .primaryAction)
+        }
+        ToolbarItem(placement: .primaryAction) {
+            HStack(spacing: 8) {
+                shapeActionButton
+                exportMenu
             }
         }
     }
 
-    // MARK: - install-state gates (§4.9 weightsMissing / §5 edge states)
-
-    private var anyShapeModelInstalled: Bool {
-        runtime.state.installState(.shapeSmall).isInstalled
-            || runtime.state.installState(.shapeLarge).isInstalled
+    /// What Export writes: the painted mesh (+ maps) when a paint version is shown, else the
+    /// shape mesh. Nil while a run is writing a new one.
+    private var exportSource: (mesh: URL, texture: URL?, mr: URL?)? {
+        if shapeJob.isRunning || paintJob.isRunning { return nil }
+        if let painted = paintExportSource { return (painted.mesh, painted.texture, painted.mr) }
+        return store.shapeMeshURL(for: project).map { ($0, nil, nil) }
     }
+
+    private var exportMenu: some View {
+        let source = exportSource
+        return Menu {
+            Section(source?.texture != nil ? "Painted model" : "Shape") {
+                ForEach(MeshExportFormat.allCases) { fmt in
+                    if fmt == .threeMF, source?.texture != nil {
+                        // A painted model: pick how many filament colors the texture becomes.
+                        Menu {
+                            ForEach([4, 8, 16], id: \.self) { n in
+                                Button("\(n) colors") {
+                                    if let source {
+                                        startExport(meshURL: source.mesh, texture: source.texture,
+                                                    metallicRoughness: source.mr, format: fmt, colorCount: n)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label(fmt.menuTitle, systemImage: fmt.icon)
+                        }
+                    } else {
+                        Button {
+                            if let source {
+                                startExport(meshURL: source.mesh, texture: source.texture,
+                                            metallicRoughness: source.mr, format: fmt)
+                            }
+                        } label: {
+                            Label(fmt == .threeMF ? "3MF · geometry (paint first for color)" : fmt.menuTitle,
+                                  systemImage: fmt.icon)
+                        }
+                    }
+                }
+            }
+        } label: {
+            // `.menuStyle(.button)` + `.plain` renders this label as-is (the borderless menu
+            // style re-renders it as a native pop-up, with a full-size icon and no capsule).
+            HStack(spacing: 5) {
+                Image(systemName: "square.and.arrow.up").imageScale(.small)
+                Text("Export")
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
+            }
+            .font(.callout.weight(.semibold))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 12)
+            .frame(minWidth: 96, minHeight: Self.pillHeight, maxHeight: Self.pillHeight)
+            .background(Color.primary.opacity(0.10), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(source == nil)
+        .help(source == nil ? "Generate a shape to export it" : "Export model (STL, GLB, OBJ, PLY)")
+    }
+
+    @ViewBuilder
+    private var paintIsland: some View {
+        if anyPaintModelInstalled {
+            HStack(spacing: 12) {
+                configButton(paintLabel, icon: "paintpalette", disabled: paintJob.isRunning) {
+                    showPaintSettings = true
+                }
+                .help("Paint model, quality, and painting after every Generate")
+                .popover(isPresented: $showPaintSettings, arrowEdge: .bottom) {
+                    PaintSettingsPopover(projectID: project.id).environment(store)
+                }
+                if hasShapeMesh || paintJob.isRunning {
+                    Divider().frame(height: 18)
+                    paintActionButton
+                }
+            }
+            .padding(.horizontal, 10)
+        } else {
+            configButton("Add Color", icon: "paintpalette", disabled: false) {
+                runtime.showModelManager()
+            }
+            .padding(.horizontal, 10)
+            .help("Install a paint model to texture your shapes")
+        }
+    }
+
+    /// Changes whenever the input mode or the set of installed shape models changes.
+    private var usableModelKey: String {
+        let installed = ShapeModel.allCases.filter { runtime.state.installState($0.modelID).isInstalled }
+        return project.inputMode.rawValue + ":" + installed.map(\.rawValue).joined(separator: ",")
+    }
+
+    private func ensureUsableShapeModel() {
+        guard !shapeJob.isRunning else { return }
+        // Only when the project's model is really absent: not while it is being verified at
+        // launch, queued or downloading (the user asked for it).
+        switch runtime.state.installState(project.effectiveShapeModel.modelID) {
+        case .notInstalled, .failed: break
+        default: if ShapeModel.compatible(with: project.inputMode).contains(project.effectiveShapeModel) { return }
+        }
+        store.ensureUsableShapeModel(for: project.id) { runtime.state.installState($0.modelID).isInstalled }
+    }
+
+        // MARK: - install-state gates (§4.9 weightsMissing / §5 edge states)
+
+    /// Multi-view modes need the multi-view checkpoint; Single View works with any shape model.
+    private var anyShapeModelInstalled: Bool {
+        if project.inputMode.isMultiView { return runtime.state.installState(project.effectiveShapeModel.modelID).isInstalled }
+        return ShapeModel.allCases.contains { runtime.state.installState($0.modelID).isInstalled }
+    }
+
+    /// Get the model this mode needs: start the multi-view download right away (progress shows
+    /// in Settings → Models), else open the model manager.
+    private func getShapeModel() {
+        if project.inputMode.isMultiView {
+            let id = project.effectiveShapeModel.modelID
+            switch runtime.state.installState(id) {
+            case .notInstalled, .failed: runtime.install(id)
+            case .paused: runtime.resumeInstall(id)
+            default: break
+            }
+        }
+        runtime.showModelManager()
+    }
+
+    private var getModelTitle: String {
+        guard project.inputMode.isMultiView else { return "Get Models" }
+        switch runtime.state.installState(project.effectiveShapeModel.modelID) {
+        case .downloading(let p): return "Downloading \(Int(p.fraction * 100))%"
+        case .queued, .verifying: return "Preparing Model…"
+        default: return "Get Model"
+        }
+    }
+
+    private var getModelHelp: String {
+        guard project.inputMode.isMultiView else { return "Install a shape model to generate" }
+        let model = project.effectiveShapeModel
+        return "Get the \(model.label) model. \(model.detail)"
+    }
+
     private var anyPaintModelInstalled: Bool {
         runtime.state.installState(.paintSmall).isInstalled
             || runtime.state.installState(.paintLarge).isInstalled
@@ -324,12 +536,12 @@ struct ProjectDetailView: View {
         Button(action: action) {
             Label(title, systemImage: icon)
                 .labelStyle(.titleAndIcon)
-                .font(.callout.weight(.semibold))
+                .font(.callout.weight(.semibold).monospacedDigit())
                 .foregroundStyle(.white)
                 .lineLimit(1)
                 .fixedSize()
                 .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                .frame(minWidth: 96, minHeight: Self.pillHeight)
                 .background(fill, in: Capsule())
                 .contentShape(Capsule())
         }
@@ -339,15 +551,24 @@ struct ProjectDetailView: View {
     /// Paint config summary for the toolbar (model + chosen texture quality).
     private var paintLabel: String {
         let quality = project.paintAdvanced ? "Custom" : project.paintQuality.label
-        return "\(project.paintModel.label) · \(quality)"
+        return "\(project.paintModel.label) · \(quality)" + (project.autoPaint ? " · Auto" : "")
     }
+
+    /// Every toolbar pill (Generate, Paint, Export) shares this height and capsule shape.
+    private static let pillHeight: CGFloat = 28
 
     private var paintPink: Color { Color(red: 0.90, green: 0.25, blue: 0.85) }
     private var shapeBlue: Color { Color(red: 0.20, green: 0.50, blue: 0.95) }
 
     @ViewBuilder
     private var shapeActionButton: some View {
-        if store.imageURL(for: project) != nil {
+        if !store.hasShapeInput(project) && !shapeJob.isRunning {
+            // Nothing to generate from yet: keep the button in place (stable toolbar), say why.
+            actionPill("Generate", "play.fill", fill: shapeBlue) {}
+                .disabled(true)
+                .opacity(0.45)
+                .help(project.inputMode == .single ? "Add an image first" : "Add at least one view first")
+        } else {
             if shapeJob.isRunning {
                 // Cancel edges exist for Preparing…Decoding only (§4.4): the
                 // button stays visible but inert during Meshing/Committing.
@@ -357,8 +578,8 @@ struct ProjectDetailView: View {
             } else if !anyShapeModelInstalled {
                 // No shape weights at all: an explicit CTA that routes to the model
                 // manager (§4.9 weightsMissing — never a bare error).
-                actionPill("Get Models", "arrow.down.circle", fill: .gray) { runtime.showModelManager() }
-                    .help("Install a shape model to generate")
+                actionPill(getModelTitle, "arrow.down.circle", fill: .gray) { getShapeModel() }
+                    .help(getModelHelp)
             } else if project.generations.isEmpty {
                 actionPill("Generate", "play.fill", fill: shapeBlue) { runtime.requestGenerate(project.id) }
             } else {
@@ -370,20 +591,14 @@ struct ProjectDetailView: View {
     @ViewBuilder
     private var paintActionButton: some View {
         if paintJob.isRunning {
-            // §4.5 allows cancel only from Rendering/Denoising.
+            // Every stage before Committing can be stopped (see PaintJobState.isCancellable).
             actionPill("Stop", "stop.fill", fill: .red) { runtime.cancelPaint(project.id) }
                 .disabled(!paintJob.isCancellable)
                 .opacity(paintJob.isCancellable ? 1 : 0.45)
-        } else if !anyPaintModelInstalled {
-            actionPill("Get Models", "arrow.down.circle", fill: .gray) { runtime.showModelManager() }
-                .help("Install a paint model to texture")
         } else {
-            // Gated until a shape mesh exists; the island carries the reason tooltip
-            // (macOS hides help tags on disabled controls).
-            actionPill("Paint", "paintbrush.fill", fill: paintPink) { runtime.requestPaint(project.id) }
-                .disabled(!hasShapeMesh)
-                .opacity(hasShapeMesh ? 1 : 0.45)
-                .help(hasShapeMesh ? "Generate a texture" : "")
+            actionPill(project.currentGeneration?.kind == .paint ? "Repaint" : "Paint",
+                       "paintbrush.fill", fill: paintPink) { runtime.requestPaint(project.id) }
+                .help("Texture the current shape now")
         }
     }
 
@@ -417,14 +632,13 @@ struct ProjectDetailView: View {
             } else if shapeJob.isRunning {
                 PointCloud()                     // animation while loading (no content yet)
                     .frame(width: 150, height: 150)
-            } else if store.imageURL(for: project) != nil, case .idle = shapeJob {
+            } else if store.hasShapeInput(project), case .idle = shapeJob {
                 // Image imported but nothing generated yet: a clear CTA in the pane
                 // itself (the toolbar pill alone is easy to miss on first use).
                 generateCTA
             }
             statusOverlay
-            exportOverlay(meshURL: shapeJob.isRunning ? nil : store.shapeMeshURL(for: project),
-                          texture: nil)
+            if !paintMode { historyOverlay }      // in paint mode it sits on the paint pane
         }
     }
 
@@ -441,55 +655,49 @@ struct ProjectDetailView: View {
             if anyShapeModelInstalled {
                 actionPill("Generate", "play.fill", fill: shapeBlue) { runtime.requestGenerate(project.id) }
             } else {
-                actionPill("Get Models", "arrow.down.circle", fill: .gray) { runtime.showModelManager() }
-                Text("Install a shape model to generate")
+                actionPill(getModelTitle, "arrow.down.circle", fill: .gray) { getShapeModel() }
+                    .help(getModelHelp)
+                Text(project.inputMode.isMultiView ? "Multi-view input needs the Hunyuan3D-2mv model"
+                                                   : "Install a shape model to generate")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
         }
     }
 
-    // MARK: - Export
+    // MARK: - Version history
 
-    /// A floating export menu in the top-right of a viewport. Renders only when there's
-    /// a finished mesh to export. `texture` non-nil ⇒ GLB/OBJ embed the painted texture.
+    /// Version history, floating in the top-right corner of the right-most viewer.
     @ViewBuilder
-    private func exportOverlay(meshURL: URL?, texture: URL?, metallicRoughness: URL? = nil) -> some View {
-        if let meshURL {
-            VStack {
-                HStack {
-                    Spacer()
-                    Menu {
-                        ForEach(MeshExportFormat.allCases) { fmt in
-                            Button {
-                                startExport(meshURL: meshURL, texture: texture,
-                                            metallicRoughness: metallicRoughness, format: fmt)
-                            } label: {
-                                Label(fmt.menuTitle, systemImage: fmt.icon)
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 28, height: 28)
-                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .strokeBorder(.white.opacity(0.12)))
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .help("Export model (STL, GLB, OBJ, PLY)")
-                }
-                Spacer()
+    private var historyOverlay: some View {
+        if !project.generations.isEmpty {
+            Button { showHistory = true } label: {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 28, height: 28)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(.white.opacity(0.12)))
+                    .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
+            .buttonStyle(.plain)
+            .help("Version history (\(project.generations.count))")
+            .accessibilityLabel("Version history")
+            .popover(isPresented: $showHistory, arrowEdge: .bottom) {
+                VersionHistoryView(projectID: project.id, onClose: { showHistory = false })
+                    .environment(store)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
             .padding(10)
         }
     }
 
+    // MARK: - Export
+
     private func startExport(meshURL: URL, texture: URL?, metallicRoughness: URL? = nil,
-                             format: MeshExportFormat) {
+                             format: MeshExportFormat,
+                             colorCount: Int = ThreeMFExporter.defaultColorCount) {
         let panel = NSSavePanel()
         let safe = project.name
             .replacingOccurrences(of: "/", with: "-")
@@ -506,7 +714,7 @@ struct ProjectDetailView: View {
                 do {
                     try MeshExporter.export(meshURL: meshURL, texture: texture,
                                             metallicRoughness: metallicRoughness,
-                                            format: format, to: dest)
+                                            format: format, colorCount: colorCount, to: dest)
                     DispatchQueue.main.async { NSWorkspace.shared.activateFileViewerSelecting([dest]) }
                 } catch {
                     DispatchQueue.main.async {
@@ -524,7 +732,65 @@ struct ProjectDetailView: View {
     /// so it updates immediately when you change quality. Full quant is omitted.
     private var settingsLabel: String {
         let s = project.resolvedSettings
-        return s.quant == .full ? s.model.label : "\(s.model.label) · \(s.quant.label)"
+        let quality = project.advancedMode ? "Custom" : project.quality.label
+        return s.quant == .full ? quality : "\(quality) · \(s.quant.label)"
+    }
+
+    /// Shape model dropdown: every model this input mode can use. Installed ones switch
+    /// directly; missing ones start their download (progress in Settings → Models).
+    private var shapeModelMenu: some View {
+        let current = project.effectiveShapeModel
+        return Menu {
+            Section(project.inputMode.isMultiView ? "Multi-view models" : "Shape models") {
+                ForEach(ShapeModel.compatible(with: project.inputMode)) { m in
+                    let state = runtime.state.installState(m.modelID)
+                    if state.isInstalled {
+                        // A Toggle draws the system checkmark in the menu's own check column.
+                        Toggle(isOn: Binding(get: { m == current },
+                                             set: { if $0 { store.setShapeModel(m, for: project.id) } })) {
+                            Text(m.label)
+                            Text(m.detail)
+                        }
+                    } else {
+                        Button {
+                            switch state {
+                            case .paused: runtime.resumeInstall(m.modelID)
+                            case .notInstalled, .failed: runtime.install(m.modelID)
+                            default: break
+                            }
+                            runtime.showModelManager()
+                        } label: {
+                            Text(m.label)
+                            Text("\(downloadHint(state, m)) · \(m.detail)")
+                        }
+                    }
+                }
+            }
+            Divider()
+            Button("Manage Models…") { runtime.showModelManager() }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "cube")
+                Text(current.label)
+            }
+            .font(.callout)
+            .fixedSize()
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(shapeJob.isRunning)
+        .help(project.inputMode.isMultiView
+              ? "Multi-view model: Turbo is fastest, Fast adds detail, Standard is best but slowest"
+              : "Shape model: Small is fastest, Large adds detail, MV Turbo treats the image as the front view")
+    }
+
+    private func downloadHint(_ state: ModelInstallState, _ m: ShapeModel) -> String {
+        switch state {
+        case .downloading(let p): return "Downloading \(Int(p.fraction * 100))%"
+        case .queued, .verifying: return "Preparing…"
+        case .paused: return "Paused, click to resume"
+        default: return "Download \(OnboardingView.gb(ModelCatalog.model(m.modelID).totalBytes))"
+        }
     }
 
     /// What to show in the viewer: the latest streamed preview mesh while running,
@@ -547,6 +813,8 @@ struct ProjectDetailView: View {
             // right after a run finishes, or when switching to another project.
             if objectLoading {
                 statusPill("Loading object…", detail: nil, fraction: nil)
+            } else if let r = runtime.lastShapeReport[project.id] {
+                runReport(r)
             }
         case .failed(let stage, let message):
             FailurePill(title: "Couldn't generate — \(stage)", message: message, stage: stage,
@@ -563,13 +831,38 @@ struct ProjectDetailView: View {
         }
     }
 
+    /// Time + peak memory of the run that just finished (bottom-left, unobtrusive).
+    private func runReport(_ r: ShapeRunReport) -> some View {
+        VStack {
+            Spacer()
+            HStack {
+                Label(String(format: "%.0f s · peak %.1f GB%@%@", r.totalSeconds, Double(r.peakMLXBytes) / 1e9,
+                             r.views > 1 ? " · \(r.views) views" : "", r.lowMemory ? " · low-memory" : ""),
+                      systemImage: "gauge.with.dots.needle.33percent")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(.ultraThinMaterial, in: Capsule())
+                Spacer()
+            }
+            .padding(12)
+        }
+        .help("Engine time and MLX peak memory of the last run")
+    }
+
     private func statusPill(_ label: String, detail: String?, fraction: Double?) -> some View {
         VStack {
             Spacer()
             VStack(spacing: 8) {
-                Text(detail.map { "\(label) \($0)" } ?? label)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                    let started = runtime.shapeStartedAt[project.id]
+                    let elapsed = shapeJob.isRunning ? started.map { Int(ctx.date.timeIntervalSince($0)) } : nil
+                    Text((detail.map { "\(label) \($0)" } ?? label)
+                         + (elapsed.map { String(format: " · %d:%02d", $0 / 60, $0 % 60) } ?? ""))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
                 SmoothProgressBar(fraction: fraction)
                     .frame(width: 200, height: 4)
             }
@@ -691,6 +984,19 @@ private struct StreamImage: View {
         }
         .task(id: url.path) {
             image = (try? Data(contentsOf: url)).flatMap(NSImage.init(data:))
+        }
+    }
+}
+
+/// The toolbar shows our own title (with rename), so the system one is hidden. The window
+/// keeps the project name for the Window menu and Mission Control where the OS allows it.
+private struct CustomToolbarTitle: ViewModifier {
+    let name: String
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, *) {
+            content.navigationTitle(name).toolbar(removing: .title)
+        } else {
+            content.navigationTitle("")
         }
     }
 }

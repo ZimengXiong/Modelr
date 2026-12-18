@@ -42,8 +42,10 @@ public struct Pipeline {
     }
 
     /// latents [1,N,64] -> dense (R+1)^3 SDF grid (MLXArray, float32).
+    /// `isCancelled` is polled between chunks; a cancelled grid is padded with zeros and must
+    /// be discarded by the caller (which checks `isCancelled` again).
     public func gridSDF(latents: MLXArray, resolution R: Int, bound: Float = 1.01,
-                        numChunks: Int = 50000) -> MLXArray {
+                        numChunks: Int = 50000, isCancelled: () -> Bool = { false }) -> MLXArray {
         let kv = vae.decode(latents / vae.scaleFactor)
         eval(kv)
         let n = R + 1
@@ -57,6 +59,10 @@ public struct Pipeline {
         var chunks: [MLXArray] = []
         var s = 0
         while s < total {
+            if isCancelled() {
+                chunks.append(MLXArray.zeros([total - s], type: Float.self))
+                break
+            }
             let e = Swift.min(s + numChunks, total)
             let q = xyz[s ..< e].expandedDimensions(axis: 0)            // [1,P,3]
             let sdf = vae.geoDecoder(q, kv).reshaped([-1]).asType(.float32)
@@ -68,10 +74,16 @@ public struct Pipeline {
     }
 
     /// Evaluate the geo-decoder SDF at arbitrary query points (flat P*3 coords) -> [P].
-    func decodePoints(kv: MLXArray, pts: [Float], count P: Int, numChunks: Int) -> [Float] {
+    /// On cancel the rest is padded with NaN (inactive) so indices stay valid.
+    func decodePoints(kv: MLXArray, pts: [Float], count P: Int, numChunks: Int,
+                      isCancelled: () -> Bool = { false }) -> [Float] {
         var out = [Float](); out.reserveCapacity(P)
         var s = 0
         while s < P {
+            if isCancelled() {
+                out.append(contentsOf: [Float](repeating: .nan, count: P - s))
+                break
+            }
             let e = Swift.min(s + numChunks, P)
             let q = MLXArray(Array(pts[(s * 3) ..< (e * 3)]), [1, e - s, 3])
             let sdf = vae.geoDecoder(q, kv).reshaped([-1]).asType(.float32)
@@ -87,7 +99,7 @@ public struct Pipeline {
     /// Bit-for-bit the same algorithm as hy3dmlx query_grid_octree; only geoDecoder hits MLX.
     public func gridSDFOctree(latents: MLXArray, resolution R: Int = 256, bound: Float = 1.01,
                               minResolution: Int = 63, mcLevel: Float = 0.0,
-                              numChunks: Int = 8000) -> MLXArray {
+                              numChunks: Int = 8000, isCancelled: () -> Bool = { false }) -> MLXArray {
         let kv = vae.decode(latents / vae.scaleFactor); eval(kv)
         let bmin = -bound, bsize = 2 * bound
         var resList: [Int] = []
@@ -110,10 +122,12 @@ public struct Pipeline {
                 }
             }
         }
-        var grid = decodePoints(kv: kv, pts: coarse, count: n0 * n0 * n0, numChunks: numChunks)
+        var grid = decodePoints(kv: kv, pts: coarse, count: n0 * n0 * n0, numChunks: numChunks,
+                                isCancelled: isCancelled)
         var gn = n0
 
         for li in 1 ..< resList.count {
+            if isCancelled() { break }                                  // caller discards the grid
             let res = resList[li], gs = res + 1, step = bsize / Float(res)
             var near = Self.nearSurfaceMask(grid, gn, mcLevel)
             let expand = (res == resList.last!) ? 0 : 1
@@ -140,7 +154,8 @@ public struct Pipeline {
                     }
                 }
             }
-            let vals = decodePoints(kv: kv, pts: pts, count: nidx.count, numChunks: numChunks)
+            let vals = decodePoints(kv: kv, pts: pts, count: nidx.count, numChunks: numChunks,
+                                    isCancelled: isCancelled)
             var newGrid = [Float](repeating: Float.nan, count: gs * gs * gs)
             for m in 0 ..< nidx.count { newGrid[nidx[m]] = vals[m] }
             grid = newGrid; gn = gs

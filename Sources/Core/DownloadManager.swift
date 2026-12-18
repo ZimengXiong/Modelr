@@ -26,6 +26,9 @@ final class DownloadManager: @unchecked Sendable {
         var session: URLSession = .shared
         /// Emit a progress event at most every N bytes (plus file boundaries).
         var progressByteInterval: Int64 = 4 << 20
+        /// Already-on-disk copies of a catalog file to reuse instead of downloading (hard-linked
+        /// when on the same volume, else copied). Size must match; the verify step still hashes.
+        var localSources: @Sendable (ModelID, CatalogFile) -> [URL] = { _, _ in [] }
     }
 
     private let config: Configuration
@@ -38,6 +41,11 @@ final class DownloadManager: @unchecked Sendable {
     /// Files (model/relPath) whose streamed hash matched this session — verify
     /// can skip re-reading them.
     private var sessionVerified = Set<String>()
+    /// Local source copies whose sha256 failed verification - skipped on retry so
+    /// the download falls through to the network instead of looping.
+    private var failedLocalSources = Set<String>()
+    /// Which local source was linked/copied into a final file, keyed model/relPath.
+    private var linkedLocalSources: [String: URL] = [:]
 
     init(configuration: Configuration, emit: @escaping @Sendable (AppEvent) -> Void) {
         self.config = configuration
@@ -115,12 +123,53 @@ final class DownloadManager: @unchecked Sendable {
         task?.cancel()
     }
 
+    /// `.cancelDownload` — stop the transfer, wait until its task has ended (so nothing
+    /// writes a partial afterwards), then delete the install folder. Skips the delete if
+    /// the same model was started again in the meantime.
+    func cancelAndRemove(_ model: ModelID) {
+        lock.lock()
+        let task = currentModel == model ? currentTask : nil
+        if task != nil { pausing = true }
+        lock.unlock()
+        task?.cancel()
+        Task.detached(priority: .utility) { [weak self] in
+            await task?.value
+            guard let self else { return }
+            let restarted = self.lock.withLock { self.currentModel == model }
+            if !restarted { self.removeFiles(for: model) }
+        }
+    }
+
     /// `.removeModelFiles` — delete the whole install folder (incl. partials).
     func removeFiles(for model: ModelID) {
         try? FileManager.default.removeItem(at: installDir(for: model))
         lock.lock()
-        sessionVerified = sessionVerified.filter { !$0.hasPrefix("\(model.rawValue)/") }
+        let prefix = "\(model.rawValue)/"
+        sessionVerified = sessionVerified.filter { !$0.hasPrefix(prefix) }
+        failedLocalSources = failedLocalSources.filter { !$0.hasPrefix(prefix) }
+        linkedLocalSources = linkedLocalSources.filter { !$0.key.hasPrefix(prefix) }
         lock.unlock()
+    }
+
+    private static func localKey(_ model: ModelID, _ file: CatalogFile) -> String {
+        "\(model.rawValue)/\(file.path)"
+    }
+
+    private static func localSourceKey(_ model: ModelID, _ file: CatalogFile, _ src: URL) -> String {
+        "\(model.rawValue)/\(file.path)->\(src.path)"
+    }
+
+    /// First usable local source for a file: exact size and not a source whose
+    /// checksum already failed in this session.
+    private func availableLocalSource(for model: ModelID, file: CatalogFile) -> URL? {
+        for src in config.localSources(model, file) where Self.fileSize(src) == file.bytes {
+            let failed: Bool = {
+                lock.lock(); defer { lock.unlock() }
+                return failedLocalSources.contains(Self.localSourceKey(model, file, src))
+            }()
+            if !failed { return src }
+        }
+        return nil
     }
 
     // MARK: - download loop
@@ -144,6 +193,25 @@ final class DownloadManager: @unchecked Sendable {
                 }
                 try FileManager.default.createDirectory(
                     at: final.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if let src = availableLocalSource(for: model, file: file) {
+                    try? FileManager.default.removeItem(at: final)
+                    var linked = true
+                    do { try FileManager.default.linkItem(at: src, to: final) }       // zero-copy
+                    catch {
+                        do { try FileManager.default.copyItem(at: src, to: final) }
+                        catch { linked = false }
+                    }
+                    if linked {
+                        lock.withLock { linkedLocalSources[Self.localKey(model, file)] = src }
+                        completedBytes += file.bytes
+                        var p = DownloadProgress()
+                        p.fileIndex = index + 1; p.fileCount = cat.files.count
+                        p.currentFileName = file.path; p.fileBytes = file.bytes; p.fileTotal = file.bytes
+                        p.totalBytes = completedBytes; p.totalExpected = cat.totalBytes
+                        emit(.downloadProgressed(model, attempt: attempt, progress: p))
+                        continue                               // hashed by the verify step
+                    }
+                }
                 try await downloadFile(model: model, catalog: cat, file: file,
                                        fileIndex: index, completedBytes: &completedBytes,
                                        attempt: attempt)
@@ -273,19 +341,27 @@ final class DownloadManager: @unchecked Sendable {
             for file in cat.files {
                 let final = finalURL(model, file)
                 guard Self.fileSize(final) == file.bytes else {
-                    error = "\(file.path) is missing or truncated."
-                    break
+                    if error == nil { error = "\(file.path) is missing or truncated." }
+                    continue
                 }
                 let key = "\(model.rawValue)/\(file.path)"
                 let alreadyVerified: Bool = { lock.lock(); defer { lock.unlock() }
                                               return sessionVerified.contains(key) }()
                 if alreadyVerified { continue }
                 if let digest = try? Self.sha256(of: final), digest == file.sha256 {
-                    lock.lock(); sessionVerified.insert(key); lock.unlock()
+                    lock.withLock {
+                        sessionVerified.insert(key)
+                        _ = linkedLocalSources.removeValue(forKey: key)
+                    }
                 } else {
                     try? FileManager.default.removeItem(at: final)
-                    error = "\(file.path) failed checksum verification."
-                    break
+                    lock.withLock {
+                        if let src = linkedLocalSources.removeValue(forKey: key) {
+                            failedLocalSources.insert(Self.localSourceKey(model, file, src))
+                        }
+                    }
+                    if error == nil { error = "\(file.path) failed checksum verification." }
+                    // keep verifying: every bad linked local source must be marked failed
                 }
             }
             lock.lock()
@@ -317,8 +393,14 @@ final class DownloadManager: @unchecked Sendable {
             let scoped = folder.startAccessingSecurityScopedResource()
             defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
 
+            // Accept the slot folder itself or an HF repo checkout containing the subfolder.
+            var folder = folder.resolvingSymlinksInPath()
+            if let sub = cat.remoteSubfolder,
+               fm.fileExists(atPath: folder.appendingPathComponent(sub).path) {
+                folder = folder.appendingPathComponent(sub).resolvingSymlinksInPath()
+            }
             for file in cat.files {                        // size validation first
-                let src = folder.appendingPathComponent(file.path)
+                let src = folder.appendingPathComponent(file.path).resolvingSymlinksInPath()
                 guard Self.fileSize(src) == file.bytes else {
                     emit(.importWeightsFinished(
                         model, error: "\(file.path) is missing or has the wrong size."))
@@ -327,12 +409,13 @@ final class DownloadManager: @unchecked Sendable {
             }
             do {
                 for file in cat.files {
-                    let src = folder.appendingPathComponent(file.path)
+                    let src = folder.appendingPathComponent(file.path).resolvingSymlinksInPath()
                     let dst = finalURL(model, file)
                     try fm.createDirectory(at: dst.deletingLastPathComponent(),
                                            withIntermediateDirectories: true)
                     try? fm.removeItem(at: dst)
-                    try fm.copyItem(at: src, to: dst)
+                    // hard link when possible (same volume, no extra disk), else copy
+                    if (try? fm.linkItem(at: src, to: dst)) == nil { try fm.copyItem(at: src, to: dst) }
                     guard try Self.sha256(of: dst) == file.sha256 else {
                         try? fm.removeItem(at: dst)
                         emit(.importWeightsFinished(
@@ -361,7 +444,14 @@ final class DownloadManager: @unchecked Sendable {
 
     private func describe(_ error: Error) -> String {
         switch error {
-        case Failure.http(let code): return "The server returned HTTP \(code)."
+        case Failure.http(let code):
+            switch code {
+            case 401, 403: return "The server refused the download (HTTP \(code)). The model may require accepting its license on huggingface.co; or use Import to install a local copy."
+            case 404: return "The model file wasn't found on the server (HTTP 404). Update Modelr, or use Import with a local copy."
+            case 429: return "Hugging Face is rate-limiting downloads (HTTP 429). Wait a few minutes, then Retry."
+            case 500...599: return "The server had a problem (HTTP \(code)). Retry in a moment; the download resumes where it stopped."
+            default: return "The server returned HTTP \(code)."
+            }
         case Failure.hashMismatch(let path): return "\(path) failed checksum verification."
         case Failure.shortRead: return "The connection ended before the file was complete."
         case Failure.message(let m): return m

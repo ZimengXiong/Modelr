@@ -19,6 +19,8 @@ enum AppEffect: Equatable {
     case startDownload(ModelID, attempt: UInt64)
     /// Cancel the in-flight transfer, keep `.partial` bytes.
     case pauseDownload(ModelID)
+    /// Stop the transfer, wait for it to end, then delete the install folder.
+    case cancelDownload(ModelID)
     /// Confirm every file's size + recorded sha256 after the last file completes.
     case verifyFiles(ModelID, attempt: UInt64)
     /// Delete the model's install folder (+ any partials).

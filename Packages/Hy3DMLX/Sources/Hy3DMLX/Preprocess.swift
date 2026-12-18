@@ -8,6 +8,8 @@ import MLX
 /// resize, alpha-recenter, white composite, ImageNet normalize — runs as MLX tensor ops.
 /// Mirrors hy3dmlx/preprocess.py: alpha-recenter with border -> composite on white -> normalize.
 public enum Preprocess {
+    static let maxDecodeSide = 1024
+
     /// decode a file -> straight-alpha RGBA floats [0,1], top-left row-major (host: ImageIO)
     static func decode(_ path: String) -> (rgba: [Float], w: Int, h: Int)? {
         guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
@@ -17,12 +19,25 @@ public enum Preprocess {
 
     /// decode a CGImage (e.g. from the photo picker) -> straight-alpha RGBA floats [0,1]
     static func decode(_ img: CGImage) -> (rgba: [Float], w: Int, h: Int)? {
-        let w = img.width, h = img.height
+        guard img.width > 0, img.height > 0 else { return nil }
+        // Cap the longest side so a 48 MP photo never allocates full-resolution byte + float
+        // buffers; the 518 resize below samples from the (still larger) capped image.
+        var w = img.width, h = img.height
+        if max(w, h) > maxDecodeSide {
+            let k = Double(maxDecodeSide) / Double(max(w, h))
+            w = max(1, Int((Double(w) * k).rounded())); h = max(1, Int((Double(h) * k).rounded()))
+        }
         var bytes = [UInt8](repeating: 0, count: w * h * 4)
-        guard let ctx = CGContext(data: &bytes, width: w, height: h, bitsPerComponent: 8,
-                                  bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))   // bitmap rows are top-left
+        // The context may only use the buffer's pointer inside withUnsafeMutableBytes.
+        let drawn = bytes.withUnsafeMutableBytes { raw -> Bool in
+            guard let ctx = CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8,
+                                      bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            ctx.interpolationQuality = .high
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))   // bitmap rows are top-left
+            return true
+        }
+        guard drawn else { return nil }
         var out = [Float](repeating: 0, count: w * h * 4)
         for i in 0 ..< w * h {
             let a = Float(bytes[i * 4 + 3]) / 255

@@ -14,3 +14,7 @@ vendor/*/.build/
 # screenshots live in docs/images/ and are committed explicitly.
 docs/e2e/
 .claude/
+.xcbuild*/
+
+# Local shortcut to the Debug build
+/Modelr Dev.app

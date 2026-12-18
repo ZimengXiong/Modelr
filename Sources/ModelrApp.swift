@@ -17,6 +17,8 @@ struct ModelrApp: App {
                 }
         }
         .defaultSize(width: 1180, height: 760)
+        // Keep the full-height toolbar: hiding the system title would otherwise compact it.
+        .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("New Project") { runtime.store.newProject() }

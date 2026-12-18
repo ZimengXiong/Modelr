@@ -158,53 +158,62 @@ final class ReducerPaintTests: XCTestCase {
         XCTAssertEqual(w.jobState, .preparing)
     }
 
-    // MARK: cancel — ONLY Rendering and Denoising have edges (§4.5)
+    // MARK: cancel — every stage before Committing
 
-    func testCancelFromRenderingAndDenoising() {
-        for stage in [PaintStage.rendering, .denoising(step: 3, total: 10)] {
+    func testCancelFromEngineStagesStopsTheEngine() {
+        let stages: [PaintStage] = [.rendering, .denoising(step: 3, total: 10),
+                                    .decoding, .upscaling, .baking, .inpainting]
+        for stage in stages {
             var w = PaintWalker()
             w.to(stage)
             let effects = w.send(.paintCancelRequested(project: w.project))
-            XCTAssertEqual(w.jobState, .cancelling)
-            XCTAssertEqual(effects, [.cancelEngine(w.key)])
+            XCTAssertEqual(w.jobState, .cancelling, "\(stage)")
+            XCTAssertEqual(effects, [.cancelEngine(w.key)], "\(stage)")
 
-            let done = w.send(.paintEngineFinished(project: w.project, token: w.token, result: .cancelled))
-            XCTAssertEqual(w.jobState, .idle)
+            // Even a run that finished anyway is discarded.
+            let done = w.send(.paintEngineFinished(project: w.project, token: w.token, result: .success))
+            XCTAssertEqual(w.jobState, .idle, "\(stage)")
             XCTAssertEqual(done, [.discardPaintStaging(project: w.project, token: w.token),
-                                  .releaseEngine(w.key)])
+                                  .releaseEngine(w.key)], "\(stage)")
         }
     }
 
-    func testCancelHasNoEdgeAnywhereElse() {
-        // Preparing
-        var w = PaintWalker()
-        w.toPreparing()
+    func testCancelWhileLoadingTheModel() {
+        var w = PaintWalker(); w.toLoading()
+        XCTAssertEqual(w.send(.paintCancelRequested(project: w.project)), [.cancelEngine(w.key)])
+        XCTAssertEqual(w.jobState, .cancelling)
+        w.send(.paintEngineFinished(project: w.project, token: w.token, result: .cancelled))
+        XCTAssertEqual(w.jobState, .idle)
+    }
+
+    func testCancelWhilePreparingResolvesWhenStagingLands() {
+        var w = PaintWalker(); w.toPreparing()
         XCTAssertEqual(w.send(.paintCancelRequested(project: w.project)), [])
-        XCTAssertEqual(w.jobState, .preparing)
+        XCTAssertEqual(w.jobState, .cancelling)
+        let landed = w.send(.paintStaged(project: w.project, token: w.token, error: nil))
+        XCTAssertEqual(w.jobState, .idle)
+        XCTAssertEqual(landed, [.discardPaintStaging(project: w.project, token: w.token)])
+    }
 
-        // Unwrapping
-        w = PaintWalker(); w.toUnwrapping()
+    func testCancelWhileUnwrappingResolvesWhenUnwrapFinishes() {
+        var w = PaintWalker(); w.toUnwrapping()
         XCTAssertEqual(w.send(.paintCancelRequested(project: w.project)), [])
-        XCTAssertEqual(w.jobState, .unwrapping)
+        XCTAssertEqual(w.jobState, .cancelling)
+        let done = w.send(.paintUnwrapFinished(project: w.project, token: w.token, error: nil))
+        XCTAssertEqual(w.jobState, .idle)
+        XCTAssertEqual(done, [.discardPaintStaging(project: w.project, token: w.token)])
+    }
 
-        // WaitingForEngine
-        w = PaintWalker(); w.toWaiting()
-        XCTAssertEqual(w.send(.paintCancelRequested(project: w.project)), [])
-        XCTAssertEqual(w.jobState, .waitingForEngine)
+    func testCancelWhileWaitingLeavesTheEngineQueue() {
+        var w = PaintWalker(); w.toWaiting()
+        let effects = w.send(.paintCancelRequested(project: w.project))
+        XCTAssertEqual(w.jobState, .idle)
+        XCTAssertEqual(effects.first, .discardPaintStaging(project: w.project, token: w.token))
+        XCTAssertFalse(w.state.engine.queue.contains(w.key))
+    }
 
-        // LoadingModel
-        w = PaintWalker(); w.toLoading()
-        XCTAssertEqual(w.send(.paintCancelRequested(project: w.project)), [])
-        XCTAssertEqual(w.jobState, .loadingModel)
-
-        // Post-denoise stages
-        for stage in [PaintStage.decoding, .upscaling, .baking, .inpainting] {
-            w = PaintWalker(); w.to(stage)
-            XCTAssertEqual(w.send(.paintCancelRequested(project: w.project)), [])
-        }
-
-        // Committing
-        w = PaintWalker(); w.to(.baking)
+    func testCommittingCannotBeCancelled() {
+        var w = PaintWalker(); w.to(.baking)
         w.send(.paintEngineFinished(project: w.project, token: w.token, result: .success))
         XCTAssertEqual(w.send(.paintCancelRequested(project: w.project)), [])
         XCTAssertEqual(w.jobState, .committing)

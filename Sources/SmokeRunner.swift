@@ -1,4 +1,5 @@
 import AppKit
+import SceneKit
 import Foundation
 import UniformTypeIdentifiers
 
@@ -19,6 +20,11 @@ import UniformTypeIdentifiers
 ///   MODELR_SMOKE_DOWNLOAD=<slug> download-only mode: install one model through
 ///                                the real DownloadManager (resume-aware), then
 ///                                exit — exercises §4.3 against the live repo
+///   MODELR_SMOKE_MODEL=multiview shape-only multi-view walk (no paint): needs
+///                                shape-mv installed or under MODELR_SMOKE_IMPORT, plus
+///   MODELR_SMOKE_VIEWS=front=a.png,left=b.png,…   Multi View mode, or
+///   MODELR_SMOKE_SHEET=<png>     Image Sheet mode (auto grid + OCR labels;
+///   MODELR_SMOKE_SHEET_ORDER=front,left,back,right  assigns cells without labels)
 @MainActor
 enum SmokeRunner {
     private static let env = ProcessInfo.processInfo.environment
@@ -73,6 +79,10 @@ enum SmokeRunner {
         }
 
         let modelChoice = env["MODELR_SMOKE_MODEL"] ?? "small"
+        if modelChoice == "multiview" {
+            try await runMultiViewMode(runtime: runtime)
+            return
+        }
         guard modelChoice == "small" || modelChoice == "large" else {
             throw fail("MODELR_SMOKE_MODEL must be small or large (got \(modelChoice))")
         }
@@ -210,6 +220,119 @@ enum SmokeRunner {
         capture("06-exported")
     }
 
+    // MARK: - multi-view mode (shape only)
+
+    private static func runMultiViewMode(runtime: AppRuntime) async throws {
+        // MODELR_SMOKE_MV_MODEL=turbo (default) | fast | standard
+        let mvChoice: ShapeModel = ["fast": .multiviewFast, "standard": .multiviewStandard][env["MODELR_SMOKE_MV_MODEL"] ?? ""] ?? .multiview
+        let model = mvChoice.modelID
+        if runtime.state.phase == .onboarding {
+            await settle()
+            capture("01-onboarding")
+        }
+        // Import every multi-view model found under the import root (so the toolbar menu
+        // shows them installed); the chosen one must end up installed.
+        if let importRoot = env["MODELR_SMOKE_IMPORT"] {
+            for id in [ModelID.shapeMultiview, .shapeMultiviewFast, .shapeMultiviewStandard]
+            where !runtime.state.installState(id).isInstalled {
+                let folder = URL(fileURLWithPath: importRoot, isDirectory: true).appendingPathComponent(id.slug)
+                guard FileManager.default.fileExists(atPath: folder.appendingPathComponent("config.yaml").path) else { continue }
+                log("importing \(id.rawValue) from \(folder.path)")
+                runtime.importWeights(id, from: folder)
+                try await waitUntil("import \(id.rawValue)", 1800) {
+                    switch runtime.state.installState(id) {
+                    case .installed, .failed: return true
+                    default: return false
+                    }
+                }
+                if case .failed(let message) = runtime.state.installState(id) {
+                    throw fail("import \(id.rawValue) failed: \(message)")
+                }
+                log("imported \(id.rawValue)")
+            }
+        }
+        if runtime.state.phase == .onboarding {
+            runtime.dispatch(.onboardingSkipped)
+            try await waitUntil("onboarding complete", 10) { runtime.state.phase == .ready }
+        }
+        guard runtime.state.installState(model).isInstalled else {
+            throw fail("\(model.rawValue) is not installed; set MODELR_SMOKE_IMPORT or preinstall")
+        }
+
+        let store = runtime.store
+        let project = store.newProject()
+        let tag: String
+        if let sheetPath = env["MODELR_SMOKE_SHEET"], !sheetPath.isEmpty {
+            tag = "sheet"
+            store.rename(project.id, to: "Smoke sheet")
+            store.setInputMode(.sheet, for: project.id)
+            guard let url = await store.setSheetImage(fromURL: URL(fileURLWithPath: sheetPath), for: project.id),
+                  let cg = SheetSplitter.loadCGImage(url) else { throw fail("sheet import failed") }
+            let grid = SheetSplitter.guessGrid(cg)
+            var regions = SheetSplitter.initialRegions(url: url, image: cg, grid: grid, ocr: true)
+            if let order = env["MODELR_SMOKE_SHEET_ORDER"] {
+                let sides = order.split(separator: ",").map { ViewSide(rawValue: String($0).trimmingCharacters(in: .whitespaces)) }
+                for i in regions.indices where regions[i].side == nil && i < sides.count { regions[i].side = sides[i] }
+            }
+            let views = SheetSplitter.extract(url: url, image: cg, regions: regions)
+            store.applySheetSplit(grid: grid, regions: regions, views: views, for: project.id)
+            log("sheet: grid \(grid.rawValue), cells " + regions.map { "\($0.id)=\($0.side?.rawValue ?? "-")\($0.detectedText.map { "(\"\($0)\")" } ?? "")" }.joined(separator: " "))
+        } else {
+            tag = "views"
+            store.rename(project.id, to: "Smoke multi-view")
+            store.setInputMode(.multiView, for: project.id)
+            for pair in (env["MODELR_SMOKE_VIEWS"] ?? "").split(separator: ",") {
+                let kv = pair.split(separator: "=", maxSplits: 1).map(String.init)
+                guard kv.count == 2, let side = ViewSide(rawValue: kv[0]) else { throw fail("bad view spec \(pair)") }
+                await store.setViewImage(fromURL: URL(fileURLWithPath: kv[1]), side: side, for: project.id)
+                if let e = store.importErrors[project.id] { throw fail("view import failed: \(e)") }
+            }
+        }
+        store.setShapeModel(mvChoice, for: project.id)
+        guard let p = store.project(project.id), store.hasShapeInput(p) else { throw fail("no views were set") }
+        log("project: mode=\(p.inputMode.rawValue) views=\(store.shapeViewURLs(for: p).map(\.side.rawValue)) model=\(p.effectiveShapeModel.rawValue)")
+        await settle()
+        capture("02-\(tag)-input")
+
+        runtime.requestGenerate(project.id)
+        var capturedPreview = false
+        try await waitUntil("shape run", 1800) {
+            let state = runtime.state.shapeState(project.id)
+            if case .denoising = state, !capturedPreview, runtime.shapePreviews[project.id] != nil {
+                capturedPreview = true
+                capture("03-\(tag)-generating")
+            }
+            if case .failed(let stage, let message) = state {
+                lastFailure = "shape failed at \(stage): \(message)"
+                return true
+            }
+            return state == .idle && store.project(project.id)?.currentGeneration?.kind == .shape
+        }
+        if let failure = lastFailure { throw fail(failure) }
+        guard let gen = store.project(project.id)?.currentGeneration else { throw fail("no generation committed") }
+        let report = runtime.lastShapeReport[project.id]
+        log(String(format: "shape: committed in %.1fs, views=%d, peak MLX %.2f GB, low-memory %@",
+                   gen.durationSeconds ?? -1, gen.viewFilesRaw?.count ?? 0,
+                   Double(gen.peakMemoryBytes ?? 0) / 1e9, (report?.lowMemory ?? false) ? "on" : "off"))
+        guard (gen.viewFilesRaw?.count ?? 0) == store.shapeViewURLs(for: store.project(project.id)!).count else {
+            throw fail("committed version does not record every view")
+        }
+        try await Task.sleep(nanoseconds: 3_000_000_000)    // let the viewer load the mesh
+        await settle()
+        capture("04-\(tag)-done")
+        captureViewer("05-\(tag)-viewer")
+
+        guard let content = store.project(project.id).flatMap({ store.currentViewerContent(for: $0) }),
+              case .mesh(let meshURL) = content else { throw fail("no untextured mesh in the viewer") }
+        for format in [MeshExportFormat.glb, .stl] {
+            let dest = outDir.appendingPathComponent("modelr-mv-\(tag).\(format.rawValue)")
+            try MeshExporter.export(meshURL: meshURL, texture: nil, format: format, to: dest)
+            let bytes = (try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            guard bytes > 1000 else { throw fail("exported \(format.rawValue) is empty") }
+            log("export: \(dest.lastPathComponent) (\(bytes) bytes)")
+        }
+    }
+
     // MARK: - download-only mode (§4.3 against the live repo)
 
     private static func runDownloadMode(runtime: AppRuntime, slug: String) async throws {
@@ -291,6 +414,26 @@ enum SmokeRunner {
     /// Give SwiftUI a couple of runloop turns so the state just reached is on screen.
     private static func settle() async {
         for _ in 0..<3 { try? await Task.sleep(nanoseconds: 150_000_000) }
+    }
+
+    /// SceneKit's own render of the 3D viewer (a window capture can miss Metal-layer content).
+    private static func captureViewer(_ name: String) {
+        func find(_ v: NSView) -> SCNView? {
+            if let s = v as? SCNView { return s }
+            for sub in v.subviews { if let s = find(sub) { return s } }
+            return nil
+        }
+        let roots = NSApp.windows.compactMap { $0.contentView?.superview ?? $0.contentView }
+        guard let scn = roots.lazy.compactMap(find).first else {
+            log("capture \(name): no SCNView in \(NSApp.windows.count) windows"); return
+        }
+        let image = scn.snapshot()
+        guard let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+              let png = rep.representation(using: .png, properties: [:]) else { log("capture \(name): encode failed"); return }
+        let url = outDir.appendingPathComponent("\(name).png")
+        try? png.write(to: url)
+        let nodes = scn.scene?.rootNode.childNodes.count ?? 0
+        log("capture \(name): \(Int(image.size.width))x\(Int(image.size.height)) scene nodes=\(nodes) -> \(url.lastPathComponent)")
     }
 
     /// Self-capture the app's own window (allowed without screen-recording

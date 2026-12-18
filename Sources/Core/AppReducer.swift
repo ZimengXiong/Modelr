@@ -95,6 +95,25 @@ enum AppReducer {
                 break
             }
 
+        case .installCancelRequested(let model):
+            switch state.installState(model) {
+            case .downloading:
+                state.models[model] = .notInstalled
+                effects.append(.cancelDownload(model))
+                if state.activeInstall == model { state.activeInstall = nil }
+                effects += startNextInstallIfFree(&state)
+            case .queued:
+                // A resumed download waits here too, so drop its partials.
+                state.installQueue.removeAll { $0 == model }
+                state.models[model] = .notInstalled
+                effects.append(.removeModelFiles(model))
+            case .paused:
+                state.models[model] = .notInstalled
+                effects.append(.removeModelFiles(model))
+            default:
+                break
+            }
+
         case .importWeightsRequested(let model, let folder):
             switch state.installState(model) {
             case .notInstalled, .failed, .paused:
@@ -188,11 +207,18 @@ enum AppReducer {
             let key = JobKey(kind: .shape, project: project, token: token)
             switch job.state {
             case .cancelling:
-                job.state = .idle
-                job.fraction = nil
-                state.shape[project] = job
-                effects.append(.discardShapeStaging(project: project, token: token))
-                effects += releaseEngine(&state, key)
+                if case .success = result {              // the engine finished anyway: keep the result
+                    job.state = .committing
+                    state.shape[project] = job
+                    effects += releaseEngine(&state, key)
+                    effects.append(.commitShape(project: project, token: token))
+                } else {
+                    job.state = .idle
+                    job.fraction = nil
+                    state.shape[project] = job
+                    effects.append(.discardShapeStaging(project: project, token: token))
+                    effects += releaseEngine(&state, key)
+                }
             case .loadingModel, .conditioning, .denoising, .decoding, .meshing:
                 switch result {
                 case .success:
@@ -274,8 +300,15 @@ enum AppReducer {
             effects.append(.stagePaint(project: project, token: token))
 
         case .paintStaged(let project, let token, let error):
-            guard var job = state.paint[project], job.token == token,
-                  job.state == .preparing else { break }
+            guard var job = state.paint[project], job.token == token else { break }
+            if job.state == .cancelling {                // stopped while preparing
+                job.state = .idle
+                job.fraction = nil
+                state.paint[project] = job
+                if error == nil { effects.append(.discardPaintStaging(project: project, token: token)) }
+                break
+            }
+            guard job.state == .preparing else { break }
             if let error {
                 job.state = .failed(stage: "Preparing", message: error)
                 state.paint[project] = job
@@ -287,8 +320,15 @@ enum AppReducer {
             }
 
         case .paintUnwrapFinished(let project, let token, let error):
-            guard var job = state.paint[project], job.token == token,
-                  job.state == .unwrapping else { break }
+            guard var job = state.paint[project], job.token == token else { break }
+            if job.state == .cancelling {                // stopped while unwrapping
+                job.state = .idle
+                job.fraction = nil
+                state.paint[project] = job
+                effects.append(.discardPaintStaging(project: project, token: token))
+                break
+            }
+            guard job.state == .unwrapping else { break }
             if let error {
                 job.state = .failed(stage: "Unwrapping", message: error)
                 state.paint[project] = job
@@ -355,13 +395,24 @@ enum AppReducer {
 
         case .paintCancelRequested(let project):
             guard var job = state.paint[project] else { break }
+            let key = JobKey(kind: .paint, project: project, token: job.token)
             switch job.state {
-            case .rendering, .denoising:                 // the only cancel edges in §4.5
-                job.state = .cancelling
+            case .preparing, .unwrapping:
+                job.state = .cancelling                  // resolves when staging/unwrap lands
                 state.paint[project] = job
-                effects.append(.cancelEngine(JobKey(kind: .paint, project: project, token: job.token)))
+            case .waitingForEngine:
+                job.state = .idle                        // dequeue
+                job.fraction = nil
+                state.paint[project] = job
+                state.engine.queue.removeAll { $0 == key }
+                effects.append(.discardPaintStaging(project: project, token: job.token))
+                effects += releaseEngine(&state, key)    // no-op unless a grant is in flight
+            case .loadingModel, .rendering, .denoising, .decoding, .upscaling, .baking, .inpainting:
+                job.state = .cancelling                  // the engine stops at its next check
+                state.paint[project] = job
+                effects.append(.cancelEngine(key))
             default:
-                break
+                break                                    // committing: too late to stop
             }
 
         case .paintFailureDismissed(let project):

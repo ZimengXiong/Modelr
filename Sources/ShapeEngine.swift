@@ -16,6 +16,14 @@ enum GenerationOutcome {
     case failure(String)
 }
 
+/// Engine-measured numbers of a finished shape run (shown in the UI, recorded per version).
+struct ShapeRunReport: Sendable {
+    var totalSeconds: Double
+    var peakMLXBytes: Int
+    var lowMemory: Bool
+    var views: Int
+}
+
 /// In-process MLX shape generation — the native-Swift replacement for the Python
 /// shape worker. Loads a `ShapeGenerator` (the vendored Hy3DMLX pipeline) once and
 /// keeps it resident across runs; all heavy work runs off the main thread on a
@@ -31,37 +39,103 @@ final class ShapeEngine {
     final class Run: CancellableRun {
         private let lock = NSLock()
         private var _cancelled = false
+        private var _memoryPressure = false
         var cancelled: Bool { lock.lock(); defer { lock.unlock() }; return _cancelled }
+        /// The run was stopped by the system memory-pressure watcher (reported as a failure
+        /// with guidance, not as a user cancel).
+        var stoppedForMemory: Bool { lock.lock(); defer { lock.unlock() }; return _memoryPressure }
         func cancel() { lock.lock(); _cancelled = true; lock.unlock() }
+        func cancelForMemoryPressure() { lock.lock(); _cancelled = true; _memoryPressure = true; lock.unlock() }
     }
+
+    static let memoryPressureMessage =
+        "macOS reported critical memory pressure, so the run was stopped before the system had to kill Modelr. "
+        + "Close other apps, or turn on Low-memory mode / 8-bit weights in the shape settings, then retry."
 
     /// Mirrors the old `GenerationService.run` contract: callbacks may arrive on a
     /// background queue; the caller hops to the main actor.
     @discardableResult
-    func generate(imageURL: URL, output: URL, weightsURL: URL, quantize: Int,
-                  steps: Int, guidance: Float, resolution: Int, seed: UInt64,
+    /// Low-memory decision: explicit setting wins; when the same weights + quantization
+    /// are already resident, keep the loaded mode (the resident model would otherwise
+    /// make available memory look low and force a reload); else automatic when the
+    /// estimated need of this run exceeds what macOS can hand out right now.
+    static func resolveLowMemory(_ setting: Bool?, weightsURL: URL, quantize: Int, views: Int,
+                                 resolution: Int = 256, residentLowMemory: Bool? = nil) -> Bool {
+        if let setting { return setting }
+        if let residentLowMemory { return residentLowMemory }
+        let bytes = (try? FileManager.default.attributesOfItem(atPath: weightsURL.path)[.size] as? UInt64) ?? 5_000_000_000
+        let need = MemoryBudget.estimateShapeRunBytes(checkpointBytes: bytes, quantize: quantize,
+                                                      views: views, lowMemory: false,
+                                                      cfg: ShapeGenerator.checkpointUsesCFG(weightsURL),
+                                                      resolution: resolution)
+        return need > MemoryBudget.availableBytes()
+    }
+
+    private static func cancellationOutcome(_ run: Run) -> GenerationOutcome {
+        .failure(run.stoppedForMemory ? memoryPressureMessage : "Cancelled")
+    }
+
+    struct Request {
+        var imageURL: URL
+        /// Multi-view conditioning (side, image); empty = single image.
+        var views: [(side: ViewSide, url: URL)] = []
+        var output: URL
+        var weightsURL: URL
+        var quantize: Int
+        var steps: Int
+        var guidance: Float
+        var resolution: Int
+        var seed: UInt64
+        var lowMemory: Bool?
+    }
+
+    @discardableResult
+    func generate(_ req: Request,
                   onProgress: @escaping (String, String?, Double?) -> Void,
                   onPreview: @escaping (URL) -> Void,
+                  onReport: @escaping (ShapeRunReport) -> Void = { _ in },
                   onFinish: @escaping (GenerationOutcome) -> Void) -> Run {
         let run = Run()
         queue.async { [weak self] in
             guard let self else { return }
             if run.cancelled { onFinish(.failure("Cancelled")); return }
-            guard let cg = Self.loadCGImage(imageURL) else {
+            var views: [ViewImage] = []
+            for v in req.views {
+                guard let cg = Self.loadCGImage(v.url) else {
+                    onFinish(.failure("Couldn't read the \(v.side.rawValue) view.")); return
+                }
+                views.append(ViewImage(slot: ViewSlot(rawValue: v.side.index)!, image: cg))
+            }
+            guard let cg = Self.loadCGImage(req.imageURL) else {
                 onFinish(.failure("Couldn't read the input image.")); return
             }
+            let cachedPrefix = "\(req.weightsURL.path)#\(req.quantize)#"
+            let residentLowMemory: Bool? = {
+                guard self.cachedGen != nil, let key = self.cachedKey else { return nil }
+                if key == cachedPrefix + "true" { return true }
+                if key == cachedPrefix + "false" { return false }
+                return nil
+            }()
+            let lowMemory = Self.resolveLowMemory(req.lowMemory, weightsURL: req.weightsURL,
+                                                  quantize: req.quantize, views: max(views.count, 1),
+                                                  resolution: req.resolution,
+                                                  residentLowMemory: residentLowMemory)
+            // Stop cleanly under critical memory pressure instead of being jetsam-killed.
+            let watcher = MemoryPressureWatcher(onCritical: { run.cancelForMemoryPressure() })
+            defer { _ = watcher }
 
-            // Reuse the resident model when the weights + quantization match.
-            let key = "\(weightsURL.path)#\(quantize)"
+            // Reuse the resident model when the weights + quantization + memory mode match.
+            let key = "\(req.weightsURL.path)#\(req.quantize)#\(lowMemory)"
             let gen: ShapeGenerator
             if self.cachedKey == key, let g = self.cachedGen {
                 gen = g
             } else {
-                onProgress("Loading model…", nil, nil)
+                onProgress(lowMemory ? "Loading model (low-memory)…" : "Loading model…", nil, nil)
                 self.cachedKey = nil
                 self.cachedGen = nil                 // free the previous model before loading a new one
+                MLX.GPU.clearCache()
                 do {
-                    gen = try ShapeGenerator(weightsURL: weightsURL, quantize: quantize)
+                    gen = try ShapeGenerator(weightsURL: req.weightsURL, quantize: req.quantize, lowMemory: lowMemory)
                 } catch {
                     onFinish(.failure("Couldn't load the model: \(error.localizedDescription)"))
                     return
@@ -69,30 +143,51 @@ final class ShapeEngine {
                 self.cachedKey = key
                 self.cachedGen = gen
             }
-            if run.cancelled { onFinish(.failure("Cancelled")); return }
+            if !views.isEmpty && !gen.isMultiView {
+                onFinish(.failure("The selected model can't use multiple views. Choose the Multi-view model.")); return
+            }
+            if run.cancelled { onFinish(Self.cancellationOutcome(run)); return }
 
-            let dir = output.deletingLastPathComponent()
+            let dir = req.output.deletingLastPathComponent()
             var previewIdx = 0
-            let mesh = gen.generate(image: cg, steps: steps, guidance: guidance, seed: seed,
-                                    resolution: resolution, octree: true,
-                                    isCancelled: { run.cancelled },
-                                    onPreview: { m in
-                                        let u = dir.appendingPathComponent("preview_\(previewIdx).mesh")
-                                        previewIdx += 1
-                                        try? ShapeMeshWriter.writeMesh(m, to: u)
-                                        onPreview(u)
-                                    }) { p in
-                onProgress(p.stage, nil, Double(p.fraction))
+            let preview: (Mesh) -> Void = { m in
+                let u = dir.appendingPathComponent("preview_\(previewIdx).mesh")
+                previewIdx += 1
+                try? ShapeMeshWriter.writeMesh(m, to: u)
+                onPreview(u)
+            }
+            let progress: (ShapeGenerator.Progress) -> Void = { p in onProgress(p.stage, nil, Double(p.fraction)) }
+            let mesh: Mesh?
+            if views.isEmpty {
+                mesh = gen.generate(image: cg, steps: req.steps, guidance: req.guidance, seed: req.seed,
+                                    resolution: req.resolution, octree: true,
+                                    isCancelled: { run.cancelled }, onPreview: preview, onProgress: progress)
+            } else {
+                do {
+                    mesh = try gen.generate(views: views, steps: req.steps, guidance: req.guidance, seed: req.seed,
+                                            resolution: req.resolution, octree: true,
+                                            isCancelled: { run.cancelled }, onPreview: preview, onProgress: progress)
+                } catch {
+                    onFinish(.failure(error.localizedDescription)); return
+                }
             }
 
-            if run.cancelled { onFinish(.failure("Cancelled")); return }
-            guard let mesh else { onFinish(.failure("The model didn't produce a mesh.")); return }
+            if run.cancelled {
+                MLX.GPU.clearCache()
+                onFinish(Self.cancellationOutcome(run)); return
+            }
+            let st = gen.lastRunStats
+            onReport(ShapeRunReport(totalSeconds: st.totalSeconds, peakMLXBytes: st.peakMLXBytes,
+                                    lowMemory: lowMemory, views: max(views.count, 1)))
+            let output = req.output
+            guard let mesh, !mesh.vertices.isEmpty, !mesh.faces.isEmpty else {
+                onFinish(.failure("The model didn't produce a mesh. Check that every view shows the whole object on a clean background."))
+                return
+            }
             do {
                 try ShapeMeshWriter.writeMesh(mesh, to: output)
-                if run.cancelled {                                 // close the post-write cancel window
-                    try? FileManager.default.removeItem(at: output)
-                    onFinish(.failure("Cancelled")); return
-                }
+                // A late cancel or memory-pressure signal after the mesh is on disk must
+                // not throw away a finished result.
                 onFinish(.success)
             } catch {
                 onFinish(.failure("Couldn't write the mesh: \(error.localizedDescription)"))

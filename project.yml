@@ -5,6 +5,8 @@ options:
     macOS: "14.0"
   createIntermediateGroups: true
 
+# The engine is vendored under Packages/. To develop against a sibling Hunyuan3D-Swift
+# checkout, run `make vendor-engine` to re-sync Packages/ from it.
 packages:
   Hy3DMLX:
     path: Packages/Hy3DMLX
@@ -41,6 +43,9 @@ targets:
     sources:
       - Sources
       - Resources/Assets.xcassets
+      - path: Resources/Examples
+        type: folder
+        buildPhase: resources
     dependencies:
       - package: Hy3DMLX
         product: Hy3DMLX
