@@ -1,12 +1,12 @@
 # modelr
 
-native macos app for local image → 3d. both the shape and texture pipelines run in-process on [mlx swift](https://github.com/zimengxiong/hunyuan3d-swift) (no python, no pytorch, nothing leaves the machine) and render live in scenekit as they generate.
+native macos app for local image → 3d: one photo, up to four tagged views, or one image sheet. both the shape and texture pipelines run in-process on [mlx swift](https://github.com/zimengxiong/hunyuan3d-swift) (no python, no pytorch, nothing leaves the machine) and render live in scenekit as they generate.
 
 https://github.com/user-attachments/assets/555b455d-5e79-429d-8f7f-b768ad8bf8da
 
 ## models
 
-modelr ships four models: one small and one large per stage. interested in integrating hunyuan3d into your app? checkout [hunyuan3d-swift](https://github.com/zimengxiong/hunyuan3d-swift)
+modelr ships seven models: a small and a large shape model for one photo, three multi-view shape models, and a small and a large paint model. interested in integrating hunyuan3d into your app? checkout [hunyuan3d-swift](https://github.com/zimengxiong/hunyuan3d-swift)
 
 times below are measured in-app on an M4 Max (with mesh decimation before paint).
 
@@ -16,10 +16,13 @@ times below are measured in-app on an M4 Max (with mesh decimation before paint)
 | shape · large | `hunyuan3d-dit-v2-0-turbo` (1.1b) | 8-step consistency | ~57 s |
 | paint · small | `hunyuan3d-paint-v2-0` | rgb color, 2048 atlas | ~94 s |
 | paint · large | `hunyuan3d-paintpbr-v2-1` | pbr (albedo + metallic-roughness), 4096 atlas | ~139 s |
-| shape · multi-view | `hunyuan3d-dit-v2-mv-turbo` (1.1b, official tencent weights) | 1-4 tagged views or an image sheet | ~98 s for 3 views (M2 16 GB, CLI) |
+| shape · mv turbo | `hunyuan3d-dit-v2-mv-turbo` (1.1b) | 1-4 views, 5 steps, fastest, softer fine detail | ~98 s for 3 views (M2 16 GB, CLI) |
+| shape · mv fast | `hunyuan3d-dit-v2-mv-fast` (1.1b) | 30 steps, more detail | ~331 s for 3 views (M2 16 GB) |
+| shape · mv standard | `hunyuan3d-dit-v2-mv` (1.1b) | 30 steps with cfg, best and slowest | ~752 s for 3 views (M2 16 GB, CLI) |
 
-multi-view input (front / left / back / right slots, or one image sheet split with OCR labels) is
-described in [`docs/MULTIVIEW.md`](docs/MULTIVIEW.md),.
+the multi-view models use tencent's official `Hunyuan3D-2mv` weights as shipped. input is front / left / back / right slots, or one image sheet split by grid with ocr view labels; every empty input has a try example button. see [`docs/MULTIVIEW.md`](docs/MULTIVIEW.md).
+
+export: glb, obj, stl, ply, and 3mf. a painted model exports to 3mf with 4, 8 or 16 colors per triangle for multi-color printers (bambu studio reads them on import).
 
 ## architecture!!
 
@@ -32,7 +35,7 @@ stale-token protection) is unit-testable with no UI, network, or GPU. read
 MainActor
   AppState (reducer + state)          Sources/Core/AppReducer.swift, AppState.swift,
     - AppPhase (onboarding/ready)                  AppEvent.swift, AppEffect.swift
-    - ModelInstallStore [4 models]
+    - ModelInstallStore [7 models]
     - ProjectStore [shape/paint jobs, versions]    Sources/ProjectStore.swift
         │ effects
    ┌────┴─────────────┬───────────────────┐
@@ -49,6 +52,14 @@ MainActor
 
 ## misc
 everything lives under `~/Library/Application Support/Modelr/`:
+
+```text
+models/          one folder per installed model
+projects.json    project index
+projects/<uuid>/ inputs, masks, mesh and texture versions
+```
+
+set `MODELR_DATA_DIR` to run a build against another folder. `make install` builds debug and copies it to `/Applications`.
 
 ## install
 
