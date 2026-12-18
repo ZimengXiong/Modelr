@@ -394,8 +394,9 @@ public final class ShapeGenerator {
         onProgress?(.init(stage: "Decoding shape", fraction: 0.72))
         let tDec = Date()
         let grid = octree ? pipe.gridSDFOctree(latents: lat, resolution: resolution,
-                                               numChunks: lowMemory ? 4000 : 8000)
-                          : pipe.gridSDF(latents: lat, resolution: resolution)
+                                               numChunks: lowMemory ? 4000 : 8000,
+                                               isCancelled: isCancelled)
+                          : pipe.gridSDF(latents: lat, resolution: resolution, isCancelled: isCancelled)
         eval(grid); MLX.Memory.clearCache()       // release decode buffers before marching cubes
         stats.decodeSeconds = -tDec.timeIntervalSinceNow
         if isCancelled() { return nil }
